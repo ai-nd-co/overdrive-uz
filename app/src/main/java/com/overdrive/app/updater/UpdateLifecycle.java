@@ -10,7 +10,9 @@ import java.io.File;
 
 /**
  * Coordinates the post-update launch path so the new app process always wins
- * over zombie daemons / watchdogs left behind by the previous install.
+ * over zombie recording daemons / watchdogs left behind by the previous
+ * install, while leaving transport tunnels alive so remote access survives
+ * package replacement.
  *
  * The contract:
  *   - Old process (AppUpdater.stopAllDaemons) writes UPDATE_IN_PROGRESS_FILE
@@ -66,8 +68,15 @@ public final class UpdateLifecycle {
     }
 
     /**
-     * Hard-kill every known daemon + watchdog, wipe lock/sentinel files, then
-     * invoke onComplete on the same thread that the underlying launcher uses.
+     * Hard-kill the recording daemon family + local watchdogs, wipe
+     * lock/sentinel files, then invoke onComplete on the same thread that the
+     * underlying launcher uses.
+     *
+     * Transport daemons (cloudflared / zrok / sing-box / tailscaled) are
+     * intentionally preserved here: package replacement does not require
+     * restarting them, and killing them drops the only remote path we often
+     * have into the car during development.
+     *
      * Safe to call when no update is in progress — it's just a sweep.
      */
     public static void hardResetDaemons(Context ctx, Runnable onComplete) {
@@ -93,8 +102,8 @@ public final class UpdateLifecycle {
         //      we might miss with the pkill — gate-1/gate-2 in the watchdog
         //      loop catches them on the next iteration).
         //   2. Remove watchdog scripts so the kernel can't re-exec them.
-        //   3. pkill / killall cascade — daemon binaries first, then
-        //      ancillary binaries (cloudflared/zrok/sing-box/tailscaled).
+        //   3. pkill / killall cascade — daemon binaries only. Transport
+        //      daemons are preserved so remote access survives the update.
         //      No self-match risk now.
         //   4. Wait briefly for processes to settle, THEN remove lock files.
         //      Doing this AFTER the kills (rather than before) prevents the
@@ -110,14 +119,12 @@ public final class UpdateLifecycle {
         String script =
                 "echo \"disabled by post-update reset at $(date)\" > /data/local/tmp/camera_daemon.disabled\n" +
                 "chmod 666 /data/local/tmp/camera_daemon.disabled 2>/dev/null\n" +
-                "echo \"disabled by post-update reset at $(date)\" > /data/local/tmp/zrok.disabled\n" +
-                "chmod 666 /data/local/tmp/zrok.disabled 2>/dev/null\n" +
                 "echo \"disabled by post-update reset at $(date)\" > /data/local/tmp/acc_sentry_daemon.disabled\n" +
                 "chmod 666 /data/local/tmp/acc_sentry_daemon.disabled 2>/dev/null\n" +
                 "echo \"disabled by post-update reset at $(date)\" > /data/local/tmp/telegram_bot_daemon.disabled\n" +
                 "chmod 666 /data/local/tmp/telegram_bot_daemon.disabled 2>/dev/null\n" +
                 "rm -f /data/local/tmp/cam_watchdog.pid 2>/dev/null\n" +
-                "rm -f /data/local/tmp/start_cam_daemon.sh /data/local/tmp/start_acc_sentry.sh /data/local/tmp/start_zrok.sh /data/local/tmp/start_telegram.sh 2>/dev/null\n" +
+                "rm -f /data/local/tmp/start_cam_daemon.sh /data/local/tmp/start_acc_sentry.sh /data/local/tmp/start_telegram.sh 2>/dev/null\n" +
                 // ps+awk+kill cascade — single-source-of-truth process
                 // names below. Each pattern walks /proc and SIGKILLs the
                 // matching PIDs except the calling shell's own PID.
@@ -130,14 +137,6 @@ public final class UpdateLifecycle {
                 psAwkKillLine("acc_sentry_daemon") +
                 psAwkKillLine("telegram_bot_daemon") +
                 psAwkKillLine("sentry_proxy") +
-                psAwkKillLine("cloudflared") +
-                psAwkKillLine("zrok") +
-                psAwkKillLine("sing-box") +
-                psAwkKillLine("tailscaled") +
-                "killall -9 cloudflared 2>/dev/null\n" +
-                "killall -9 zrok 2>/dev/null\n" +
-                "killall -9 tailscaled 2>/dev/null\n" +
-                "killall -9 sing-box 2>/dev/null\n" +
                 // Brief settle so SIGKILL'd daemons release their lockfiles
                 // before we rm the lock files. Without this delay, a daemon
                 // mid-shutdown could still rewrite the lock between our
@@ -148,7 +147,6 @@ public final class UpdateLifecycle {
                 // clean. The post-update markers (UPDATE_IN_PROGRESS_FILE /
                 // POST_UPDATE_FILE) survive — new process owns them.
                 "rm -f /data/local/tmp/*_daemon.disabled 2>/dev/null\n" +
-                "rm -f /data/local/tmp/zrok.disabled 2>/dev/null\n" +
                 "rm -f " + UPDATE_IN_PROGRESS_FILE + " " + POST_UPDATE_FILE + " 2>/dev/null\n" +
                 "echo done\n";
 

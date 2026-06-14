@@ -49,6 +49,12 @@ class DaemonStartupManager(
     companion object {
         private const val TAG = "DaemonStartup"
         private const val HEALTH_CHECK_INTERVAL_MS = 30_000L  // 30 seconds
+        private const val NORMAL_CORE_START_DELAY_MS = 45_000L
+        private const val NORMAL_OPTIONAL_START_DELAY_MS = 60_000L
+        private const val NORMAL_HEALTH_CHECK_DELAY_MS = 90_000L
+        private const val POST_UPDATE_CORE_START_DELAY_MS = 5_000L
+        private const val POST_UPDATE_OPTIONAL_START_DELAY_MS = 10_000L
+        private const val POST_UPDATE_HEALTH_CHECK_DELAY_MS = 30_000L
 
         val CORE_DAEMONS: List<DaemonType> = listOf(
             DaemonType.CAMERA_DAEMON,
@@ -99,9 +105,19 @@ class DaemonStartupManager(
         }
     }
 
-    fun initializeOnAppLaunch() {
+    fun initializeOnAppLaunch(postUpdateRecovery: Boolean = false) {
         log.info(TAG, "=== Initializing daemon startup on app launch ===")
-        log.info(TAG, "Waiting 45 seconds before starting daemons (system stabilization)...")
+        if (postUpdateRecovery) {
+            log.info(
+                TAG,
+                "Post-update recovery: accelerating startup " +
+                    "(core=${POST_UPDATE_CORE_START_DELAY_MS}ms, " +
+                    "optional=${POST_UPDATE_OPTIONAL_START_DELAY_MS}ms, " +
+                    "health=${POST_UPDATE_HEALTH_CHECK_DELAY_MS}ms)"
+            )
+        } else {
+            log.info(TAG, "Waiting 45 seconds before starting daemons (system stabilization)...")
+        }
 
         // Hand off from any pre-existing bootManager (which was launched
         // before MainActivity attached). If we don't shut its scheduler
@@ -157,12 +173,25 @@ class DaemonStartupManager(
         // post-update path; missing from the cold-start launch flow.)
         clearStaleSentinels()
 
-        // Wait 45 seconds for system to fully stabilize before starting any daemons
-        handler.postDelayed({ startCoreDaemons() }, 45000)
-        handler.postDelayed({ startOptionalDaemonsFromPreferences() }, 60000)
+        val coreDelayMs = if (postUpdateRecovery) {
+            POST_UPDATE_CORE_START_DELAY_MS
+        } else {
+            NORMAL_CORE_START_DELAY_MS
+        }
+        val optionalDelayMs = if (postUpdateRecovery) {
+            POST_UPDATE_OPTIONAL_START_DELAY_MS
+        } else {
+            NORMAL_OPTIONAL_START_DELAY_MS
+        }
+        val healthDelayMs = if (postUpdateRecovery) {
+            POST_UPDATE_HEALTH_CHECK_DELAY_MS
+        } else {
+            NORMAL_HEALTH_CHECK_DELAY_MS
+        }
 
-        // Start periodic health check after initial daemons have had time to start
-        handler.postDelayed({ startDaemonHealthCheck() }, 90000)
+        handler.postDelayed({ startCoreDaemons() }, coreDelayMs)
+        handler.postDelayed({ startOptionalDaemonsFromPreferences() }, optionalDelayMs)
+        handler.postDelayed({ startDaemonHealthCheck() }, healthDelayMs)
     }
 
     /**
@@ -214,12 +243,9 @@ class DaemonStartupManager(
         // immediately. See initializeOnAppLaunch for the full rationale.
         clearStaleSentinels()
 
-        // Wait 45 seconds for system to fully stabilize before starting any daemons
-        handler.postDelayed({ startCoreDaemonsViaAdb() }, 45000)
-        handler.postDelayed({ startOptionalDaemonsViaAdb() }, 60000)
-
-        // Start periodic health check after initial daemons have had time to start
-        handler.postDelayed({ startDaemonHealthCheck() }, 90000)
+        handler.postDelayed({ startCoreDaemonsViaAdb() }, NORMAL_CORE_START_DELAY_MS)
+        handler.postDelayed({ startOptionalDaemonsViaAdb() }, NORMAL_OPTIONAL_START_DELAY_MS)
+        handler.postDelayed({ startDaemonHealthCheck() }, NORMAL_HEALTH_CHECK_DELAY_MS)
     }
 
 

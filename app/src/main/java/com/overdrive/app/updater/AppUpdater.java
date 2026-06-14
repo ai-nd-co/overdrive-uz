@@ -979,14 +979,13 @@ public class AppUpdater {
         // "no such process" exit doesn't abort the script.
         script.append("echo \"disabled for update at $(date)\" > /data/local/tmp/camera_daemon.disabled\n");
         script.append("chmod 666 /data/local/tmp/camera_daemon.disabled 2>/dev/null\n");
-        // Plant zrok + acc-sentry sentinels so their shell watchdogs
-        // (start_zrok.sh, start_acc_sentry.sh) bail out on their next
-        // iteration if our pkill misses a respawn race. Cleared below
-        // alongside camera_daemon.disabled. World-readable so the watchdogs
-        // (UID 2000) can stat the file when it was written by the install
-        // script (running as the app UID).
-        script.append("echo \"disabled for update at $(date)\" > /data/local/tmp/zrok.disabled\n");
-        script.append("chmod 666 /data/local/tmp/zrok.disabled 2>/dev/null\n");
+        // Plant acc-sentry + telegram sentinels so their shell watchdogs
+        // bail out on their next iteration if our pkill misses a respawn
+        // race. Cleared below alongside camera_daemon.disabled.
+        //
+        // Transport tunnels are intentionally preserved across package
+        // replace. They are not coupled to the app APK and killing them
+        // drops the only remote path we often have into the car.
         script.append("echo \"disabled for update at $(date)\" > /data/local/tmp/acc_sentry_daemon.disabled\n");
         script.append("chmod 666 /data/local/tmp/acc_sentry_daemon.disabled 2>/dev/null\n");
         script.append("echo \"disabled for update at $(date)\" > /data/local/tmp/telegram_bot_daemon.disabled\n");
@@ -998,17 +997,8 @@ public class AppUpdater {
         script.append(psAwkKillLine("sentry_daemon"));
         script.append(psAwkKillLine("telegram_bot_daemon"));
         script.append(psAwkKillLine("sentry_proxy"));
-        script.append(psAwkKillLine("cloudflared"));
-        script.append("killall -9 cloudflared 2>/dev/null\n");
-        script.append(psAwkKillLine("zrok"));
-        script.append("killall -9 zrok 2>/dev/null\n");
-        script.append(psAwkKillLine("sing-box"));
-        script.append("killall -9 sing-box 2>/dev/null\n");
-        script.append(psAwkKillLine("tailscaled"));
-        script.append("killall -9 tailscaled 2>/dev/null\n");
         script.append("rm -f /data/local/tmp/start_cam_daemon.sh /data/local/tmp/cam_watchdog.pid 2>/dev/null\n");
         script.append("rm -f /data/local/tmp/start_acc_sentry.sh /data/local/tmp/acc_sentry_daemon.lock 2>/dev/null\n");
-        script.append("rm -f /data/local/tmp/start_zrok.sh 2>/dev/null\n");
         script.append("rm -f /data/local/tmp/start_telegram.sh 2>/dev/null\n");
 
         // Per-daemon lock files (mirrors DaemonLauncher's killDaemonViaAdb
@@ -1019,13 +1009,12 @@ public class AppUpdater {
         script.append("rm -f /data/local/tmp/telegram_bot_daemon.lock 2>/dev/null\n");
         script.append("rm -f /data/local/tmp/*_daemon.lock 2>/dev/null\n");
         script.append("rm -f /data/local/tmp/cam_watchdog.pid 2>/dev/null\n");
-        // Clear the cam + zrok + acc-sentry disable sentinels — we needed
-        // them set above so any surviving watchdog exits, but the new
-        // MainActivity must not see them on startup or it'll leave those
-        // daemons disabled. POST_UPDATE_FILE / UPDATE_IN_PROGRESS_FILE
-        // stay in place; the new process consumes them via UpdateLifecycle.
+        // Clear the cam + acc-sentry disable sentinels — we needed them set
+        // above so any surviving watchdog exits, but the new MainActivity
+        // must not see them on startup or it'll leave those daemons
+        // disabled. POST_UPDATE_FILE / UPDATE_IN_PROGRESS_FILE stay in
+        // place; the new process consumes them via UpdateLifecycle.
         script.append("rm -f /data/local/tmp/camera_daemon.disabled 2>/dev/null\n");
-        script.append("rm -f /data/local/tmp/zrok.disabled 2>/dev/null\n");
         script.append("rm -f /data/local/tmp/acc_sentry_daemon.disabled 2>/dev/null\n");
         script.append("rm -f /data/local/tmp/telegram_bot_daemon.disabled 2>/dev/null\n");
         script.append("sleep 2\n");
@@ -1237,13 +1226,13 @@ public class AppUpdater {
             }
         } catch (InterruptedException ignored) {}
         
-        // Step 2: Kill the rest of the daemon families. cam_daemon and
-        // acc_sentry are already gone from step 1 — this loop covers the
-        // standalone daemons (telegram, proxy) and native binaries
-        // (cloudflared, zrok, sing-box, tailscaled).
+        // Step 2: Kill the rest of the app-owned daemon families.
+        // cam_daemon and acc_sentry are already gone from step 1; this loop
+        // covers the remaining app daemons that can hold stale state across
+        // install. Transport daemons are intentionally preserved so remote
+        // access survives package replace.
         String[] daemons = {"sentry_daemon",
-                "telegram_bot_daemon", "sentry_proxy", "cloudflared", "zrok", "sing-box",
-                "tailscaled"};
+                "telegram_bot_daemon", "sentry_proxy"};
         
         for (String daemon : daemons) {
             final boolean[] done = {false};
@@ -1268,10 +1257,11 @@ public class AppUpdater {
             } catch (InterruptedException ignored) {}
         }
         
-        // Step 3: Final sweep — broad pkill on every family pattern catches
-        // any stragglers (orphaned shells, late-respawn races). One syscall
-        // per family is enough; no need to re-list watchdog vs daemon
-        // separately because the broad pattern covers both.
+        // Step 3: Final sweep — broad pkill on every app-owned family
+        // pattern catches any stragglers (orphaned shells, late-respawn
+        // races). One syscall per family is enough; no need to re-list
+        // watchdog vs daemon separately because the broad pattern covers
+        // both. Transport daemons are preserved.
         // NOTE: we keep UPDATE_IN_PROGRESS_FILE / POST_UPDATE_FILE in place;
         // the new process clears them after its own hard-reset pass.
         Log.i(TAG, "Final sweep for remaining processes...");
@@ -1290,27 +1280,17 @@ public class AppUpdater {
         // subsequent install script (buildInstallScript) clears them right
         // before `am start`.
         String sweepScript =
-                "echo \"disabled by stopAllDaemons sweep at $(date)\" > /data/local/tmp/zrok.disabled\n" +
-                "chmod 666 /data/local/tmp/zrok.disabled 2>/dev/null\n" +
                 "echo \"disabled by stopAllDaemons sweep at $(date)\" > /data/local/tmp/acc_sentry_daemon.disabled\n" +
                 "chmod 666 /data/local/tmp/acc_sentry_daemon.disabled 2>/dev/null\n" +
                 "echo \"disabled by stopAllDaemons sweep at $(date)\" > /data/local/tmp/telegram_bot_daemon.disabled\n" +
                 "chmod 666 /data/local/tmp/telegram_bot_daemon.disabled 2>/dev/null\n" +
                 "rm -f /data/local/tmp/cam_watchdog.pid 2>/dev/null\n" +
-                "rm -f /data/local/tmp/start_cam_daemon.sh /data/local/tmp/start_acc_sentry.sh /data/local/tmp/start_zrok.sh /data/local/tmp/start_telegram.sh 2>/dev/null\n" +
+                "rm -f /data/local/tmp/start_cam_daemon.sh /data/local/tmp/start_acc_sentry.sh /data/local/tmp/start_telegram.sh 2>/dev/null\n" +
                 psAwkKillLine("cam_daemon") +
                 psAwkKillLine("acc_sentry") +
                 psAwkKillLine("sentry_daemon") +
                 psAwkKillLine("telegram_bot_daemon") +
                 psAwkKillLine("sentry_proxy") +
-                psAwkKillLine("cloudflared") +
-                psAwkKillLine("zrok") +
-                psAwkKillLine("sing-box") +
-                psAwkKillLine("tailscaled") +
-                "killall -9 cloudflared 2>/dev/null\n" +
-                "killall -9 zrok 2>/dev/null\n" +
-                "killall -9 tailscaled 2>/dev/null\n" +
-                "killall -9 sing-box 2>/dev/null\n" +
                 "sleep 1\n" +
                 "rm -f /data/local/tmp/*_daemon.lock 2>/dev/null\n" +
                 "echo done\n";

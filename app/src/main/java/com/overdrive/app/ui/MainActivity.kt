@@ -359,7 +359,9 @@ class MainActivity : AppCompatActivity() {
 
                     val startDaemons = Runnable {
                         runOnUiThread {
-                            daemonStartupManager.initializeOnAppLaunch()
+                            daemonStartupManager.initializeOnAppLaunch(
+                                postUpdateRecovery = isPostUpdate
+                            )
                             android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
                                 daemonStartupManager.checkAllDaemonStatuses()
                             }, 3000)
