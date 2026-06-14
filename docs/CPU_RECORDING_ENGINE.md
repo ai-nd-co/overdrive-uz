@@ -6,6 +6,25 @@ This documents the "CPU recording engine" added to Overdrive: why it exists, how
 
 ---
 
+## Status update (2026-06-15)
+
+This file is still the authoritative architecture write-up, but parts of the
+"known issues" / deploy notes below were superseded by later repo changes:
+
+- The **CPU cold-start ordering bug** described in §9 was fixed in the repo:
+  the CPU recorder is now wired before camera start, and the auto-start path
+  goes through the normal deferred `startRecording()` flow instead of a bare
+  recorder start.
+- **Surveillance-time OEM DVR bucketing** was also fixed after this report:
+  `dvr_*` clips that share a timestamp with `event_*` are now grouped with
+  Sentry instead of being hidden under Normal.
+- The **update path now preserves transport daemons** (`tailscaled`,
+  `cloudflared`, `zrok`, `sing-box`) across package replacement and uses a
+  faster post-update recovery profile, so remote access is less likely to drop
+  during installs.
+- Local builds currently require **JDK 17** (AGP 8.13). The verified local
+  toolchain is Android Studio's bundled JBR.
+
 ## 1. The problem it solves
 
 While **driving**, the head unit lags — slow keyboard, stuttering navigator, slow reverse camera. Root cause: Overdrive records all 4 surround cameras by retiling the HAL's raw **5120x960 NV21** pano (4 fisheyes side by side) into a **2560x1920** 2x2 mosaic in a **GPU (Adreno 610) shader** every frame, then dewarping + burning a telemetry overlay, rendered straight onto the encoder input surface. That continuous GL pass saturates the Adreno command queue — and the keyboard/navigator render on the **same GPU**. It is GPU contention, not CPU or RAM (the drive snapshot had ~1.8 of 8 cores idle, ~4 GB free).
@@ -78,16 +97,27 @@ A `codex-subagent` audit was requested. **Codex hung** in a runaway loop (~2 h o
 - **H1** — old CPU recorder could feed a released encoder during a toggle → `clearCpuRecorder()` before `reinitializeEncoder()`.
 - **H3** — overlay band hardcoded 160px vs scaled frame height → band now scales with `outH`.
 
-## 9. KNOWN ISSUES / next steps (important)
+## 9. Known issues / next steps (current)
 
-1. **Cold-start ordering bug (functional — top priority).** On a fresh daemon start the **camera opens ~2 s before** `initCpuRecorder` registers `cpuRecorder`, so `startCameraViaAvmReflection` takes the GPU/SurfaceTexture branch and the NV21 callback is never started. Result while driving: no CPU frames → encoder `formatAvailable=false` → recording can't start (RecordingModeManager goes into wedge-retry backoff). **Workaround:** toggle GPU→CPU once (forces `reopenCamera` after the recorder is registered → CPU path engages). **Fix:** register `cpuRecorder` **before** `camera.start()` in the cold-start path (or force a reopen after `initCpuRecorder` on init).
-2. **Deploy fragility.** The build is **debug-signed**; the car's app was uninstalled+reinstalled (the original was release-signed). The daemon is currently a **manual `app_process` launch** (survives ACC cycles, **not** a reboot) because a fresh install lacks the in-app loopback-ADB activation. The fixed native lib is staged in `/data/local/tmp/fastlib/` (push only the 2.7 MB `.so`, not the 77 MB APK, for native iterations). For a permanent setup: signed-release `adb install -r` in place (needs the keystore), or the in-app activation when stopped.
-3. **77 MB APK over a moving-car cellular Tailscale link is unreliable** — pushes stall. Use the lib-only fast path for native changes; full installs only when stationary / on good signal.
-4. **3 audit fixes are committed in code but not yet on the car** (the 77 MB ship stalled). They are robustness/parity, not blocking.
+1. **Cold-start ordering bug — resolved in repo.** Historically, the camera
+   could open before `initCpuRecorder` registered `cpuRecorder`, which left the
+   CPU engine wedged at `formatAvailable=false` until the user toggled
+   GPU→CPU. That bug is fixed in the current repo. If an installed build still
+   exhibits it, that build is older than the fix.
+2. **Deploy fragility is improved, not eliminated.** Package replacement now
+   preserves transport daemons and uses faster post-update recovery, but a
+   full APK is still large and remote installs can still fail on weak links.
+3. **77 MB APK over a moving-car cellular link is still unreliable.** Use the
+   lib-only fast path for native iterations, and prefer full APK installs only
+   when stationary / on a stable network.
+4. **Live validation remains separate from repo status.** The repo contains
+   the CPU cold-start fix, the sentry DVR bucketing fix, and the update-path
+   stability fix; each still needs confirmation on the target car build after
+   deployment.
 
 ## 10. Configuration & backups
 
-- **Settings were never lost.** The config lives at `/data/local/tmp/overdrive_config.json`, which **survives app uninstall** (same as RoadSense data in `/data/local/tmp`). Verified by diffing the live config against the full backup — **identical** settings (`rectifyStrength=100`, `telemetryOverlay.enabled=true`, codec, bydCloud creds, VIN `LGXCD4C41P0009388`, RoadSense calibration), now with `recordingEngine=CPU` and `mode=DRIVE_MODE`.
+- **Settings were never lost.** The config lives at `/data/local/tmp/overdrive_config.json`, which **survives app uninstall** (same as RoadSense data in `/data/local/tmp`). In-place `adb install -r` with the same signer also preserves normal app data. Verified by diffing the live config against the full backup — **identical** settings (`rectifyStrength=100`, `telemetryOverlay.enabled=true`, codec, bydCloud creds, VIN `LGXCD4C41P0009388`, RoadSense calibration), now with `recordingEngine=CPU` and `mode=DRIVE_MODE`.
 - **Backups taken** (`.backups/car-config/`):
   - `overdrive_config_20260613_014150_FULLBACKUP.json` — full config incl. RoadSense calibration.
   - `overdrive_config_20260614_154916_preUninstall.json` — fresh pre-uninstall snapshot.

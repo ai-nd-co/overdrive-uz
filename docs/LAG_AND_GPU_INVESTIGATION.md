@@ -8,6 +8,20 @@ Full record of the diagnosis, experiments, architecture findings, code change, a
 
 ---
 
+## Status update (2026-06-15)
+
+This file is a historical investigation snapshot. The root-cause analysis is
+still useful, but some deployment assumptions below are no longer current:
+
+- The repo now has a **working release build path** again, and local builds are
+  verified with **JDK 17** (Android Studio JBR).
+- The app update flow was patched to **preserve transport daemons across app
+  reinstall** and to use a faster post-update recovery schedule, so the old
+  "reinstall drops Tailscale/ADB" behavior is no longer intended.
+- Follow-up recording fixes landed after this investigation: the **CPU
+  recording cold-start bug** and **surveillance-time OEM DVR bucketing** are
+  fixed in the current repo.
+
 ## 1. The problem
 
 While **driving**, the head-unit tablet lags: the keyboard appears with delay, the navigator stutters, and the reverse camera opens slowly. The recording pipeline runs the four surround (AVM) cameras continuously.
@@ -98,7 +112,7 @@ How it works: changing the scale persists to config and triggers the existing en
 
 **Estimated gain (not yet measured on car):** Moderate (1920x1440) ~halves Overdrive's GPU+encode work; Aggressive (1280x960 + frame logic) ~one-sixth. The fixed `mm-qcamera` ~0.7 core (four fisheye sensors) is unavoidable.
 
-## 8. Deployment blocker (open)
+## 8. Historical deployment blocker (superseded)
 
 The installed app is **release-signed** (signer `fab834c9`); the local build uses the debug keystore, so `adb install -r` fails with a signature mismatch, and the release keystore is not in the repo (`build.gradle.kts:197` reads it from `KEYSTORE_FILE`/`KEYSTORE_PASSWORD` env). Options:
 
@@ -107,6 +121,13 @@ The installed app is **release-signed** (signer `fab834c9`); the local build use
 - **C:** uninstall + install the debug build now (you re-grant accessibility/autostart afterward).
 
 The resolution-control build is **not deployed**. The car still runs the original release v11.0.
+
+This was the correct situation at the time of the investigation. Since then:
+
+- the repo's release packaging path has been repaired,
+- a local release-type APK was built and installed in place,
+- and the update flow was changed so it no longer intentionally kills tunnel
+  daemons during package replacement.
 
 ## 9. Backups (timestamp 20260613_014150, in `.backups/car-config/`)
 
@@ -125,3 +146,6 @@ RoadSense persists to `/data/local/tmp/`, which an app uninstall does **not** wi
   1. Decide the deploy path (signing) and install the resolution build.
   2. Measure GPU at 1920x1440 and 1280x960 on the car (A/B against baseline).
   3. Optional follow-ups: port factory-style crash-safe recording (fsync+index or fragmented MP4); fix `externalCleanup` so the factory `Recorder/Normal` backlog can't refill the card; add a no-dewarp "fast retile" shader (smaller, secondary GPU win).
+
+This "current state" section is also historical to the dates above. For the
+live repo state, prefer the newer recording docs and recent git history.

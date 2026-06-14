@@ -57,6 +57,42 @@ Enable your preferred tunnel (Zrok, Cloudflared or Tailscale).
 2. Message [@userinfobot](https://t.me/userinfobot) → `/start` → copy your Chat ID
 3. In OverDrive: Settings → Notifications → enter bot token & chat ID
 
+## Development / Build Notes
+
+For local development, use **JDK 17**. The repo is on AGP 8.13 and will not
+build on Java 11. Android Studio's bundled JBR works.
+
+Typical local compile check:
+
+```powershell
+.\gradlew.bat :app:compileDebugSources -x downloadOpenCV --offline
+```
+
+Release builds use the `release` signing config from `app/build.gradle.kts` and
+read these environment variables:
+
+- `KEYSTORE_FILE`
+- `KEYSTORE_PASSWORD`
+- `KEY_ALIAS`
+- `KEY_PASSWORD`
+
+Typical release build:
+
+```powershell
+.\gradlew.bat :app:assembleRelease -x downloadOpenCV --offline
+```
+
+For faster iteration, avoid full APK reinstalls when they are not needed:
+
+- **Web/UI-only changes:** run `:app:extractWebAssets` to push
+  `src/main/assets/web` directly to `/data/local/tmp/web` on the device.
+- **Native-only changes:** prefer the lib-only fast path where possible instead
+  of pushing the full APK over a weak remote link.
+
+In-place installs with the **same package name and signer** preserve normal app
+data. The app's update flow also preserves existing tunnel daemons during
+package replacement, so remote access is less likely to drop across installs.
+
 ---
 
 ## Why OverDrive?

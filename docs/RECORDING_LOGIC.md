@@ -4,6 +4,18 @@ _Plain-language map of when Overdrive records, what it records, and how recordin
 
 ---
 
+## Status update (2026-06-15)
+
+- The UI wording for **CONTINUOUS** vs **DRIVE_MODE** now explicitly says that
+  these are **ACC-on** modes only, and that `CONTINUOUS` records while parked
+  in `P` as long as ACC stays on.
+- The **CPU recording cold-start bug** described below was fixed in the repo.
+  If an installed build still wedges at `formatAvailable=false`, it predates
+  that fix.
+- **Surveillance-time OEM DVR clips** (`dvr_*`) are now re-bucketed into
+  Sentry when a same-timestamp `event_*` clip exists, instead of always being
+  shown under Normal.
+
 ## 1. The modes (what decides if it records)
 
 `RecordingModeManager.java:46-51` defines the modes:
@@ -59,22 +71,24 @@ The UI filter buttons are **Sentry / Normal / Proximity** (`assets/web/local/eve
 | Prefix | DB `type` | Filter bucket | Meaning |
 |---|---|---|---|
 | `cam_*` / `cam2_*` … | `normal` | **Normal (dashcam)** | 360 mosaic recorded while ACC on (driving/continuous) |
-| `dvr_*` | `oemDashcam` | **Normal (dashcam)** — folded in | windshield DVR while ACC on |
+| `dvr_*` | `oemDashcam` | **Normal** when standalone ACC-on clip; **Sentry** when a matching `event_*` timestamp exists | windshield DVR while ACC on, or mirrored forward-DVR saved alongside a surveillance event |
 | `event_*` | `sentry` | **Sentry** | parked surveillance |
 | `proximity_*` | `proximity` | **Proximity** | radar events |
 | **anything else** | `normal` (fallback, `:1226-1230`) | **Normal** | **unmatched filename → defaults to dashcam** |
 
-- **"Normal" intentionally merges `cam_*` (360) + `dvr_*` (windshield)** (`:1068-1072`) — both are "driving" recordings, so this is correct: Normal is meant to show exactly the 360 + DVR recorded while driving.
-- **BUG — why surveillance/wrong files leak into "Normal":** any file whose name doesn't match the four patterns **silently defaults to `type=normal`** (`:1226-1230`). So a surveillance/event file written with a slightly-off name (or any stray `.mp4`) appears under the dashcam filter. Fix: tighten categorization (match on directory + a robust prefix), don't default unknowns to `normal`.
+- **"Normal" intentionally merges `cam_*` (360) + ACC-on `dvr_*` (windshield)** — both are driving recordings.
+- **Historical bug, now fixed in repo:** surveillance-time `dvr_*` files used to be folded into Normal even when they clearly belonged to the same parked event as an `event_*` clip. The indexer now correlates by timestamp and buckets those clips with Sentry.
+- **Still true:** any filename that matches none of the known patterns still falls back to `type=normal` (`:1226-1230`). That is a separate catch-all behavior, not the sentry DVR bug above.
 
-## 5. Known bug: 360 fails to record while driving (CPU engine cold-start)
+## 5. Historical bug: 360 fails to record while driving (CPU engine cold-start)
 
-This is the live failure ("it doesn't record the 360 while driving"):
+This was the live failure on older CPU-engine builds ("it doesn't record the
+360 while driving"):
 
 - On a **fresh daemon start in CPU mode**, the camera opens (`PanoramicCameraGpu` constructor path) **~2 s before** `GpuSurveillancePipeline.initCpuRecorder` registers the `cpuRecorder`. So `startCameraViaAvmReflection` sees `cpuRecorder == null`, takes the GPU/SurfaceTexture branch, and **never starts the NV21 callback** that feeds the CPU recorder.
 - Result: no CPU frames → the byte-buffer encoder never publishes a format → `startRecording` hits `formatAvailable=false` → `RecordingModeManager` enters wedge-retry backoff and gives up. Symptom: `startRecording(... formatAvailable=false currentMode=IDLE)` + `Wedge retry deferred … failures=N`.
-- **Workaround:** toggle `recordingEngine` GPU→CPU once (forces `reopenCamera` after the recorder is registered → CPU path engages).
-- **Fix (todo):** register `cpuRecorder` **before** `camera.start()` in the cold-start path (`init()`), or force a `reopenCamera` after `initCpuRecorder` on cold start. The GPU engine does not have this defect.
+- **Old workaround:** toggle `recordingEngine` GPU→CPU once (forces `reopenCamera` after the recorder is registered → CPU path engages).
+- **Repo status:** fixed. The CPU recorder is now wired before `camera.start()` on cold start, and the auto-start path goes through the normal `startRecording()` deferral logic. The GPU engine never had this defect.
 
 ## 6. Other blocking gates on `startRecording` (DRIVE_MODE)
 
@@ -91,6 +105,6 @@ From `GpuSurveillancePipeline.startRecording` (~`:2361`) and `RecordingModeManag
 ## 7. To make it do what you want
 
 1. **Set mode = CONTINUOUS** (not DRIVE_MODE) so it records while parked with the engine on, not just while in gear.
-2. **Fix the CPU cold-start bug** (§5) so the 360 records on boot without a manual toggle.
+2. **Run a build that includes the CPU cold-start fix** (§5) so the 360 records on boot without a manual toggle.
 3. **Set OEM Dashcam mode = smart/continuous** to record the 5th (windshield) camera as `dvr_*.mp4`.
-4. **Tighten recordings categorization** (§4) so only `cam_*`+`dvr_*` show under "Normal" and surveillance stays in "Sentry".
+4. **Keep the indexer correlation fix** (§4) so surveillance-time forward DVR clips stay under Sentry instead of being hidden in Normal.
