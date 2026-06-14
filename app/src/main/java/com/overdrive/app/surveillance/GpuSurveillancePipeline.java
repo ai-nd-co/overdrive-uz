@@ -1070,6 +1070,18 @@ public class GpuSurveillancePipeline {
         return Math.max(32, v);
     }
 
+    private void autoStartRecordingWhenReady() {
+        logger.info("Recorder ready - starting recording automatically");
+        if (camera != null) {
+            camera.setRecorderInitCallback(null);
+        }
+        try {
+            startRecording();
+        } catch (Throwable t) {
+            logger.warn("Auto-start recording failed: " + t.getMessage());
+        }
+    }
+
     /**
      * Reinitializes the encoder with current config settings.
      * This is a synchronous operation that waits for completion.
@@ -1820,7 +1832,9 @@ public class GpuSurveillancePipeline {
             }
             
             logger.info( "Starting GPU pipeline (autoRecord=" + autoStartRecording + ")...");
-            
+            final boolean cpuEngine = "CPU".equals(
+                com.overdrive.app.config.UnifiedConfigManager.getRecordingEngine());
+
             // Re-resolve camera config before starting — user may have changed
             // camera ID, profile, or role mappings via the app UI since init.
             // Resolver picks profile-default if no probed/manual config exists,
@@ -1842,7 +1856,20 @@ public class GpuSurveillancePipeline {
             } catch (Exception e) {
                 logger.debug("Camera config re-read failed: " + e.getMessage());
             }
-            
+
+            // CPU engine cold-start wiring: register the CPU recorder BEFORE camera.start()
+            // so startCameraViaAvmReflection sees cpuRecorder!=null and takes the NV21
+            // callback path on the very first open. We intentionally do this before
+            // installing the auto-start callback below; initCpuRecorder fires the
+            // callback synchronously, and a pre-open startRecording() would be too early.
+            if (cpuEngine) {
+                int rs = loadResolutionScale();
+                int cEncW = scaleEncoderDim(encoderWidth, rs);
+                int cEncH = scaleEncoderDim(encoderHeight, rs);
+                camera.initCpuRecorder(recorder, buildCpuRecorder(cEncW, cEncH), encoder);
+                logger.info("CPU recording engine pre-wired before camera start");
+            }
+
             // Start camera (this creates EGL context and initializes downscaler)
             camera.start();
             
@@ -1965,34 +1992,18 @@ public class GpuSurveillancePipeline {
             // Set callback to start recording when recorder is ready
             if (autoStartRecording) {
                 recordingMode = true;
-                camera.setRecorderInitCallback(() -> {
-                    logger.info( "Recorder ready - starting recording automatically");
-                    recorder.startRecording();
-                    currentMode = Mode.NORMAL_RECORDING;
-                    
-                    // Enable overlay for auto-started recording
-                    recorder.setOverlayRecordingModeAllowed(true);
-                    if (telemetryCollector != null && recorder.isOverlayEnabled()) {
-                        telemetryCollector.setOverlayRecordingActive(true);
-                        telemetryCollector.startPolling();
-                    }
-                });
+                camera.setRecorderInitCallback(this::autoStartRecordingWhenReady);
+                if (cpuEngine) {
+                    autoStartRecordingWhenReady();
+                }
             } else {
                 recordingMode = false;
             }
-            
-            // CPU engine: register control-only recorder + CPU pump (no GL). The CPU recorder
-            // is started against the camera object in startCameraViaAvmReflection. Engine + dims
-            // are recomputed here since this callback runs outside init()'s local scope.
-            if ("CPU".equals(com.overdrive.app.config.UnifiedConfigManager.getRecordingEngine())) {
-                int rs = loadResolutionScale();
-                int cEncW = scaleEncoderDim(encoderWidth, rs);
-                int cEncH = scaleEncoderDim(encoderHeight, rs);
-                camera.initCpuRecorder(recorder, buildCpuRecorder(cEncW, cEncH), encoder);
-                logger.info("CPU recording engine wired (control recorder + CPU pump)");
-            } else
-            // Initialize recorder on GL thread (CRITICAL: must be on GL thread!)
-            if (camera.getEglCore() != null) {
+
+            if (cpuEngine) {
+                logger.info("CPU recording engine already wired before camera start");
+            } else if (camera.getEglCore() != null) {
+                // Initialize recorder on GL thread (CRITICAL: must be on GL thread!)
                 camera.initRecorderOnGlThread(recorder, encoder);
                 logger.info( "Recorder initialization scheduled on GL thread");
                 // Wait for recorder GL bind to complete on the GL thread —

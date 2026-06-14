@@ -1023,12 +1023,17 @@ public final class RecordingsIndex {
         Stats s = new Stats();
         if (!initialized) return s;
         long todayStart = startOfTodayMillis();
+        String bucketExpr =
+            "CASE "
+                + "WHEN type = 'oemDashcam' AND " + sentryCompanionExistsSql() + " THEN 'sentry' "
+                + "WHEN type = 'oemDashcam' THEN 'normal' "
+                + "ELSE type END";
         String sql =
-            "SELECT type,"
+            "SELECT " + bucketExpr + " AS bucket_type,"
             + "  COUNT(*) AS c,"
             + "  COALESCE(SUM(size_bytes), 0) AS bytes,"
             + "  SUM(CASE WHEN ts_ms >= ? THEN 1 ELSE 0 END) AS todayC"
-            + " FROM recordings GROUP BY type";
+            + " FROM recordings GROUP BY " + bucketExpr;
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
             ps.setLong(1, todayStart);
             try (ResultSet rs = ps.executeQuery()) {
@@ -1059,17 +1064,37 @@ public final class RecordingsIndex {
     private static void buildWhere(Filter f, StringBuilder where, List<Object> args) {
         if (f == null) return;
         if (f.types != null && !f.types.isEmpty()) {
-            // Multi-type path: literal IN(...) — caller is explicit about
-            // which types to include. No auto-folding (single-type path
-            // still folds "normal" → ["normal","oemDashcam"] for compat).
-            appendAnd(where, "type IN " + inList(f.types.size()));
-            for (String t : f.types) args.add(t);
+            // Multi-type path: expand each logical bucket explicitly so
+            // sentry queries can also surface same-timestamp OEM dvr_* clips.
+            List<String> clauses = new ArrayList<>();
+            for (String t : f.types) {
+                switch (t) {
+                    case "normal":
+                        clauses.add(normalBucketSql());
+                        break;
+                    case "sentry":
+                        clauses.add(sentryBucketSql());
+                        break;
+                    case "proximity":
+                        clauses.add("type = 'proximity'");
+                        break;
+                    case "oemDashcam":
+                        clauses.add("type = 'oemDashcam'");
+                        break;
+                    default:
+                        clauses.add("type = ?");
+                        args.add(t);
+                        break;
+                }
+            }
+            if (!clauses.isEmpty()) {
+                appendAnd(where, "(" + String.join(" OR ", clauses) + ")");
+            }
         } else if (f.type != null && !f.type.isEmpty()) {
-            // Single-type path: "normal" includes oemDashcam by convention
-            // (AVM cam_* + OEM dvr_* both belong to the dashcam segment in
-            // the web UI).
             if ("normal".equals(f.type)) {
-                appendAnd(where, "type IN ('normal','oemDashcam')");
+                appendAnd(where, normalBucketSql());
+            } else if ("sentry".equals(f.type)) {
+                appendAnd(where, sentryBucketSql());
             } else {
                 appendAnd(where, "type = ?");
                 args.add(f.type);
@@ -1125,6 +1150,21 @@ public final class RecordingsIndex {
             appendAnd(where, "LOWER(place_country) = ?");
             args.add(f.country.toLowerCase(Locale.US));
         }
+    }
+
+    private static String sentryCompanionExistsSql() {
+        return "EXISTS (SELECT 1 FROM recordings sentry"
+            + " WHERE sentry.type = 'sentry' AND sentry.ts_ms = recordings.ts_ms)";
+    }
+
+    private static String normalBucketSql() {
+        return "(type = 'normal' OR (type = 'oemDashcam' AND NOT "
+            + sentryCompanionExistsSql() + "))";
+    }
+
+    private static String sentryBucketSql() {
+        return "(type = 'sentry' OR (type = 'oemDashcam' AND "
+            + sentryCompanionExistsSql() + "))";
     }
 
     private static void appendAnd(StringBuilder sb, String clause) {
