@@ -205,6 +205,7 @@
 -dontwarn javax.xml.stream.**
 -dontwarn javax.xml.transform.**
 -dontwarn javax.tools.**
+-dontwarn javax.lang.model.**
 -dontwarn javax.script.**
 
 # 9. Keep H2 functional

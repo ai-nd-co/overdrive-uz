@@ -208,8 +208,8 @@ android {
         applicationId = "com.overdrive.app"
         minSdk = 25
         targetSdk = 25
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.0.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         
         // Note: abiFilters removed - using splits.abi instead for size optimization
@@ -256,7 +256,7 @@ android {
             
             val proguardFilesList = mutableListOf(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
-                file("proguard-rules.pro")
+                rootProject.file("proguard-rules.pro")
             )
             if (loggingEnabled) {
                 // Logging enabled: do NOT include strip-logs → log calls survive R8
