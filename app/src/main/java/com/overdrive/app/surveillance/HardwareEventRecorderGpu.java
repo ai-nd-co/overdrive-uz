@@ -94,6 +94,14 @@ public class HardwareEventRecorderGpu {
     // primary encoder claims the frequency lock.
     private boolean pinOperatingRate = true;
     
+    // CPU recording engine: when true, the encoder is configured for byte-buffer
+    // input (NV12 frames fed via feedFrame) instead of a GPU input surface. The
+    // CpuPanoRecorder tiles the raw NV21 pano on the CPU and pushes NV12 here, so
+    // the Adreno does no recording work. Set via setByteBufferInput(true) before
+    // init(). Everything downstream of dequeueOutputBuffer (muxer, sidecar,
+    // segment rotation, audio) is identical to the surface path.
+    private boolean byteBufferInput = false;
+
     // Encoder
     // Volatile because release() (lifecycle thread) nulls this while the
     // trigger thread reads it post-format-barrier and the drainer thread
@@ -1147,9 +1155,13 @@ public class HardwareEventRecorderGpu {
         // Create format with Surface input - use configured codec
         MediaFormat format = MediaFormat.createVideoFormat(codecMimeType, width, height);
         
-        // CRITICAL: Use COLOR_FormatSurface for GPU input
+        // GPU path uses COLOR_FormatSurface (encoder owns the input surface).
+        // CPU path uses COLOR_FormatYUV420SemiPlanar (NV12) and is fed byte
+        // buffers via feedFrame() — no input surface is created.
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
-                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+                byteBufferInput
+                        ? MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
+                        : MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         
         format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
         format.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
@@ -1299,37 +1311,43 @@ public class HardwareEventRecorderGpu {
         }
         logger.info("Encoder configured");
         
-        // Create input surface with timeout
-        logger.info("Creating input surface...");
-        final Surface[] surfaceResult = {null};
-        final Exception[] surfaceError = {null};
-        Thread surfaceThread = new Thread(() -> {
+        // Create input surface with timeout (GPU path only). In byte-buffer
+        // (CPU) mode the encoder is fed via feedFrame() and has no input surface.
+        if (byteBufferInput) {
+            inputSurface = null;
+            logger.info("Byte-buffer input mode — no encoder input surface");
+        } else {
+            logger.info("Creating input surface...");
+            final Surface[] surfaceResult = {null};
+            final Exception[] surfaceError = {null};
+            Thread surfaceThread = new Thread(() -> {
+                try {
+                    surfaceResult[0] = encoder.createInputSurface();
+                } catch (Exception e) {
+                    surfaceError[0] = e;
+                }
+            }, "EncoderSurface");
+            surfaceThread.start();
             try {
-                surfaceResult[0] = encoder.createInputSurface();
-            } catch (Exception e) {
-                surfaceError[0] = e;
+                surfaceThread.join(10000);
+            } catch (InterruptedException e) {
+                logger.warn("Surface create interrupted");
             }
-        }, "EncoderSurface");
-        surfaceThread.start();
-        try {
-            surfaceThread.join(10000);
-        } catch (InterruptedException e) {
-            logger.warn("Surface create interrupted");
+            if (surfaceResult[0] == null) {
+                if (surfaceThread.isAlive()) {
+                    logger.error("createInputSurface TIMEOUT - hardware encoder stuck");
+                    surfaceThread.interrupt();
+                    try { encoder.release(); } catch (Exception e) {}
+                    encoder = null;
+                    throw new RuntimeException("Surface create timeout");
+                }
+                if (surfaceError[0] != null) {
+                    throw surfaceError[0];
+                }
+            }
+            inputSurface = surfaceResult[0];
+            logger.info("Input surface created");
         }
-        if (surfaceResult[0] == null) {
-            if (surfaceThread.isAlive()) {
-                logger.error("createInputSurface TIMEOUT - hardware encoder stuck");
-                surfaceThread.interrupt();
-                try { encoder.release(); } catch (Exception e) {}
-                encoder = null;
-                throw new RuntimeException("Surface create timeout");
-            }
-            if (surfaceError[0] != null) {
-                throw surfaceError[0];
-            }
-        }
-        inputSurface = surfaceResult[0];
-        logger.info("Input surface created");
         
         // Start encoder with timeout
         logger.info("Starting encoder...");
@@ -2014,6 +2032,50 @@ public class HardwareEventRecorderGpu {
      */
     public Surface getInputSurface() {
         return inputSurface;
+    }
+
+    /**
+     * Selects byte-buffer (CPU) input instead of a GPU input surface. Must be
+     * called BEFORE {@link #init()}. In this mode the encoder takes NV12 frames
+     * via {@link #feedFrame(byte[], long)} and {@link #getInputSurface()} returns
+     * null. Everything downstream (muxer, sidecar, audio, rotation) is unchanged.
+     */
+    public void setByteBufferInput(boolean enabled) {
+        this.byteBufferInput = enabled;
+    }
+
+    public boolean isByteBufferInput() {
+        return byteBufferInput;
+    }
+
+    /**
+     * Feed one NV12 frame to the encoder in byte-buffer mode. No-op if the
+     * encoder is released or not in byte-buffer mode. PTS is in microseconds;
+     * the muxer write path (writeRebased) rebases it to a zero origin, so the
+     * caller only needs to pass a monotonic timestamp (e.g. the HAL frame ts).
+     *
+     * @return true if the frame was queued, false if dropped (no input buffer / released)
+     */
+    public boolean feedFrame(byte[] nv12, long ptsUs) {
+        MediaCodec enc = encoder;
+        if (enc == null || !byteBufferInput) return false;
+        try {
+            int idx = enc.dequeueInputBuffer(10_000);
+            if (idx < 0) return false;  // encoder input pool full — drop this frame
+            ByteBuffer buf = enc.getInputBuffer(idx);
+            if (buf == null) {
+                enc.queueInputBuffer(idx, 0, 0, ptsUs, 0);
+                return false;
+            }
+            buf.clear();
+            int writable = Math.min(nv12.length, buf.capacity());
+            buf.put(nv12, 0, writable);
+            enc.queueInputBuffer(idx, 0, writable, ptsUs, 0);
+            return true;
+        } catch (IllegalStateException e) {
+            // Encoder was released/reconfigured mid-feed. Caller will rebuild.
+            return false;
+        }
     }
     
     /**

@@ -546,10 +546,12 @@ public class GpuStreamScaler {
      *
      * @param mode 0=Mosaic, 1=Front, 2=Right, 3=Rear, 4=Left,
      *             5=Raw (legacy debug passthrough — pano strip), 6=OEM Dashcam,
-     *             7=BlindSpot L, 8=BlindSpot R
+     *             7=BlindSpot L, 8=BlindSpot R,
+     *             9=Left front wheel, 10=Left rear wheel,
+     *             11=Right front wheel, 12=Right rear wheel
      */
     public void setViewMode(int mode) {
-        if (mode < 0 || mode > 8) return;
+        if (mode < 0 || mode > 12) return;
         if (mode != 7 && mode != 8 && mode == this.currentViewMode) return;   // idempotent — no upload needed (BS modes 7/8 always re-apply side sign)
         this.currentViewMode = mode;
         // Resolve the sampler coefficients for the active side (7 = -1, 8 = +1).
@@ -1113,6 +1115,21 @@ public class GpuStreamScaler {
             "        if (flip.y > 0.5) sampledLocal.y = 0.5 - sampledLocal.y;\n" +
             "        samplePos = corner + sampledLocal;\n" +
             com.overdrive.app.camera.GlUtil.APA_CENTER_INSET_GLSL +
+            "    } else if (uApaMode > 2.5 && uViewMode >= 9 && uViewMode <= 12) {\n" +
+            "        // Wheel presets (DiLink 4): zoomed crops of the side cameras.\n" +
+            "        bool leftSide = (uViewMode == 9 || uViewMode == 10);\n" +
+            "        bool frontWheel = (uViewMode == 9 || uViewMode == 11);\n" +
+            "        vec2 corner = leftSide ? uProducerForLeft : uProducerForRight;\n" +
+            "        vec2 flip = leftSide ? uFlipForLeft : uFlipForRight;\n" +
+            "        float cropX = leftSide ? (frontWheel ? 0.00 : 0.38) : (frontWheel ? 0.38 : 0.00);\n" +
+            "        float cropY = 0.38;\n" +
+            "        float cropW = 0.62;\n" +
+            "        float cropH = 0.62;\n" +
+            "        vec2 cropLocal = vec2(cropX + vTexCoord.x * cropW, cropY + vTexCoord.y * cropH);\n" +
+            "        if (flip.x > 0.5) cropLocal.x = 1.0 - cropLocal.x;\n" +
+            "        if (flip.y > 0.5) cropLocal.y = 1.0 - cropLocal.y;\n" +
+            "        samplePos = corner + (cropLocal * 0.5);\n" +
+            com.overdrive.app.camera.GlUtil.APA_CENTER_INSET_GLSL +
             "    } else if (uApaMode > 2.5 && (uViewMode == 7 || uViewMode == 8)) {\n" +
             "        // View 7/8 sampler (DiLink 4).\n" +
             "        //   mode 7 (camera blend mode L) = sideSign -1\n" +
@@ -1186,6 +1203,18 @@ public class GpuStreamScaler {
             "        float localX = mod(vTexCoord.x, 0.5) * 0.5;\n" +
             "        float localY = mod(vTexCoord.y, 0.5) * 2.0;\n" +
             "        samplePos = vec2(localX + stripOffsetX, localY);\n" +
+            "    } else if (uViewMode >= 9 && uViewMode <= 12) {\n" +
+            "        // Wheel presets (legacy 4-strip): zoomed crops of left/right.\n" +
+            "        bool leftSide = (uViewMode == 9 || uViewMode == 10);\n" +
+            "        bool frontWheel = (uViewMode == 9 || uViewMode == 11);\n" +
+            "        float startX = leftSide ? leftOffset : rightOffset;\n" +
+            "        float cropX = leftSide ? (frontWheel ? 0.00 : 0.38) : (frontWheel ? 0.38 : 0.00);\n" +
+            "        float cropY = 0.38;\n" +
+            "        float cropW = 0.62;\n" +
+            "        float cropH = 0.62;\n" +
+            "        float localX = cropX + vTexCoord.x * cropW;\n" +
+            "        float localY = cropY + vTexCoord.y * cropH;\n" +
+            "        samplePos = vec2(startX + (localX * 0.25), localY);\n" +
             "    } else if (uViewMode == 7 || uViewMode == 8) {\n" +
             "        // View 7/8 sampler (legacy 4-strip).\n" +
             "        //   mode 7 (camera blend mode L) = sideSign -1\n" +

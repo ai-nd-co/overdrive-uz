@@ -45,6 +45,11 @@ object BlindSpotControl {
                 val bs = UnifiedConfigManager.forceReload().optJSONObject("blindspot")
                 val enabled = bs?.optBoolean("enabled", false) ?: false
                 val preview = bs?.optBoolean("debugPreview", false) ?: false
+                if (enabled || preview) {
+                    BlindSpotControlStripService.startIfPermitted(context.applicationContext)
+                } else {
+                    BlindSpotControlStripService.stop(context.applicationContext)
+                }
                 post(if (enabled || preview) "/api/bs/enable" else "/api/bs/disable")
             } catch (t: Throwable) {
                 Log.w(TAG, "sync failed: ${t.message}")

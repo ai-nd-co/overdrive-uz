@@ -4,6 +4,8 @@ import com.overdrive.app.storage.StorageManager;
 import com.overdrive.app.telemetry.TelemetryDataCollector;
 
 import com.overdrive.app.camera.PanoramicCameraGpu;
+import com.overdrive.app.camera.CpuPanoRecorder;
+import com.overdrive.app.camera.NativePanoProcessor;
 
 import java.io.File;
 
@@ -77,6 +79,19 @@ public class GpuSurveillancePipeline {
     // instead of double-allocating the lane.
     private boolean bsEnabling = false;
     private volatile int bsViewMode = 7;   // 7=Rear+Left, 8=Right+Rear
+    private volatile int bsCurrentGear = com.overdrive.app.monitor.GearMonitor.GEAR_P;
+    private volatile double bsSteeringAngleDeg = Double.NaN;
+    private volatile boolean bsReverseActive = false;
+    private volatile boolean bsManualOverride = false;
+    private volatile int bsManualViewMode = 3;
+    private volatile String bsTriggerSource = "none";
+    private volatile boolean bsOdAvailable = false;
+    private volatile int bsReverseAutoThresholdDeg = 90;
+    private volatile int bsReverseAutoHysteresisDeg = 20;
+    private volatile boolean bsManualResetOnReverseExit = true;
+    private volatile boolean bsReverseEnabled = true;
+    private volatile boolean bsReverseGeometryActive = false;
+    private volatile boolean bsLastSteeringUnavailableLogged = false;
     // On-screen geometry for the SC layer (panel pixels). Read from config on
     // enable; defaults to a top-right card. setBsGeometry updates it live.
     // BS-GEO-3: single atomic rect [x,y,w,h] (panel px) so a reader never sees a
@@ -754,7 +769,9 @@ public class GpuSurveillancePipeline {
     public void applyBatchedChange(
             GpuPipelineConfig.RecordingQuality quality,
             GpuPipelineConfig.VideoCodec codec,
-            Integer fps) {
+            Integer fps,
+            Integer resolutionScale,
+            String recordingEngine) {
         synchronized (reconfigLock) {
             // Three knobs, three different reconfig costs:
             //   - Bitrate: inline via MediaCodec.setParameters(VIDEO_BITRATE).
@@ -806,6 +823,29 @@ public class GpuSurveillancePipeline {
                 if (camera != null) camera.setTargetFps(clampedFps);
             }
 
+            // Resolution scale: like codec, a true dimension change needs a full
+            // encoder + recorder reinit (MediaFormat width/height are set at
+            // configure() time). Persist now; reinitializeEncoder() reads the
+            // new scale via loadResolutionScale() and rebuilds at the new size.
+            boolean resolutionChanged = false;
+            if (resolutionScale != null) {
+                int s = (resolutionScale == 50 || resolutionScale == 75) ? resolutionScale : 100;
+                int prev = loadResolutionScale();
+                com.overdrive.app.config.UnifiedConfigManager.setResolutionScale(s);
+                if (s != prev) resolutionChanged = true;
+            }
+
+            // Recording engine (GPU vs CPU): swaps the capture path + recorder, so
+            // like codec/resolution it needs a full reinit. reinitializeEncoder()
+            // reads the new engine via UnifiedConfigManager.getRecordingEngine().
+            boolean engineChanged = false;
+            if (recordingEngine != null) {
+                String eng = "CPU".equalsIgnoreCase(recordingEngine) ? "CPU" : "GPU";
+                String prev = com.overdrive.app.config.UnifiedConfigManager.getRecordingEngine();
+                com.overdrive.app.config.UnifiedConfigManager.setRecordingEngine(eng);
+                if (!eng.equals(prev)) engineChanged = true;
+            }
+
             // FIX (audit R7): gate against concurrent stop() teardown. Config
             // persistence above is fine (RMM re-reads on next activation); skip
             // the live reconfig so we don't half-rebuild against a torn-down
@@ -821,9 +861,9 @@ public class GpuSurveillancePipeline {
                 return;
             }
 
-            // Inline-update path: bitrate change without codec change. Encoder
-            // stays alive, recording continues seamlessly.
-            if (!codecChanged) {
+            // Inline-update path: bitrate/fps change with no codec, resolution, or
+            // engine change. Encoder stays alive, recording continues seamlessly.
+            if (!codecChanged && !resolutionChanged && !engineChanged) {
                 if (newBitrate > 0) {
                     try {
                         encoder.setBitrate(newBitrate);
@@ -863,8 +903,10 @@ public class GpuSurveillancePipeline {
             // Codec-change path: full reinit cycle. Stops current recording,
             // releases old encoder, creates new one with the new MIME type
             // (and the latest bitrate/fps from config), restarts recording.
-            logger.info("Batched apply: codec changed — reinitializing encoder (quality=" + quality
-                + ", codec=" + codec + ", fps=" + (fps == null ? "n/a" : clampedFps) + ")");
+            logger.info("Batched apply: codec/resolution/engine changed — reinitializing encoder (quality=" + quality
+                + ", codec=" + codec + ", fps=" + (fps == null ? "n/a" : clampedFps)
+                + ", resScale=" + (resolutionScale == null ? "n/a" : resolutionScale)
+                + ", engine=" + (recordingEngine == null ? "n/a" : recordingEngine) + ")");
 
             boolean wasSurveillance = currentMode == Mode.SURVEILLANCE;
             boolean wasNormalRecording = currentMode == Mode.NORMAL_RECORDING;
@@ -876,7 +918,23 @@ public class GpuSurveillancePipeline {
                     Thread.sleep(500);
                 }
 
+                // H1: stop any existing CPU recorder BEFORE reinitializeEncoder() releases the old
+                // encoder, so its worker can't feed a released MediaCodec mid-reinit. reinitialize's
+                // CPU branch then builds a fresh one; the GPU branch leaves it null.
+                if (camera != null) {
+                    camera.clearCpuRecorder();
+                }
+
                 reinitializeEncoder();
+
+                // Engine toggle: the capture path (SurfaceTexture vs NV21 callback) is bound at
+                // camera start, so reopen the camera to switch it. reinitializeEncoder() above
+                // already registered/cleared the CPU recorder; the reopen re-runs the capture
+                // branch (~1s blip, one clean segment boundary).
+                if (engineChanged && camera != null) {
+                    logger.info("Engine changed — reopening camera to switch capture path");
+                    camera.reopenCamera();
+                }
 
                 if (bitrateController != null && newBitrate > 0) {
                     bitrateController.setImmediateBitrate(newBitrate);
@@ -983,6 +1041,36 @@ public class GpuSurveillancePipeline {
     }
 
     /**
+     * Reads the recording resolution scale (percent of native: 100/75/50)
+     * from unified config. Applied to the encoder + mosaic-recorder output
+     * dimensions only; the camera HAL and AI lane are unaffected. Falls back
+     * to 100 (native) on any unexpected value.
+     */
+    private static int loadResolutionScale() {
+        try {
+            org.json.JSONObject rec = com.overdrive.app.config.UnifiedConfigManager
+                .loadConfig().optJSONObject("recording");
+            if (rec != null) {
+                int s = rec.optInt("resolutionScale", 100);
+                if (s == 50 || s == 75 || s == 100) return s;
+            }
+        } catch (Exception ignored) {}
+        return 100;
+    }
+
+    /**
+     * Scales a native encoder dimension by the resolution percent, aligned
+     * down to a multiple of 32 so each half of the 2x2 mosaic stays 16-aligned
+     * for the hardware encoder. scale &gt;= 100 returns the dimension unchanged.
+     */
+    private static int scaleEncoderDim(int base, int scalePct) {
+        if (scalePct >= 100) return base;
+        int v = (base * scalePct) / 100;
+        v = (v / 32) * 32;
+        return Math.max(32, v);
+    }
+
+    /**
      * Reinitializes the encoder with current config settings.
      * This is a synchronous operation that waits for completion.
      *
@@ -1036,10 +1124,18 @@ public class GpuSurveillancePipeline {
         String codecMimeType = config.getCodecMimeType();
         int bitrate = config.getEffectiveBitrate();
         int fps = loadTargetFps();
+        // Recording engine: CPU = off-GPU NV21 retile (byte-buffer encoder + control-only recorder).
+        final boolean cpuEngine = "CPU".equals(
+            com.overdrive.app.config.UnifiedConfigManager.getRecordingEngine());
+        // Resolution scale (snapshot once so encoder + recorder rebuild match).
+        final int resScale = loadResolutionScale();
+        final int encW = scaleEncoderDim(encoderWidth, resScale);
+        final int encH = scaleEncoderDim(encoderHeight, resScale);
 
         logger.info("Creating new encoder: " +
             (codecMimeType.contains("hevc") ? "H.265" : "H.264") +
-            " @ " + fps + "fps, " + (bitrate / 1_000_000) + " Mbps");
+            " @ " + fps + "fps, " + (bitrate / 1_000_000) + " Mbps, "
+            + encW + "x" + encH + " (" + resScale + "% of native)");
 
         // FIX (audit R4, Findings 1+2): on encoder allocation failure, ensure
         // both the encoder field AND the recorder's internal encoder reference
@@ -1049,7 +1145,7 @@ public class GpuSurveillancePipeline {
         // would then try to flushAndClose against a NULL encoder field while
         // recorder.encoder still points at a freed instance.
         try {
-            encoder = new HardwareEventRecorderGpu(encoderWidth, encoderHeight, fps, bitrate, codecMimeType);
+            encoder = new HardwareEventRecorderGpu(encW, encH, fps, bitrate, codecMimeType);
         } catch (Throwable t) {
             logger.warn("New encoder allocation failed — clearing recorder's stale "
                 + "encoder ref so caller can stop() cleanly: " + t.getMessage());
@@ -1110,6 +1206,11 @@ public class GpuSurveillancePipeline {
         } catch (Exception e) {
             logger.warn("Failed to apply pre-record duration on reinit: " + e.getMessage());
         }
+        // CPU engine: configure the encoder for byte-buffer NV12 input (no GPU input surface)
+        // BEFORE init(); CpuPanoRecorder feeds it via feedFrame().
+        if (cpuEngine) {
+            encoder.setByteBufferInput(true);
+        }
         encoder.init();
 
         // Wire the StorageManager cleanup gate against the new encoder so
@@ -1129,8 +1230,25 @@ public class GpuSurveillancePipeline {
             logger.warn("Failed to wire encoder writing probe: " + e.getMessage());
         }
 
-        // Reinitialize recorder with new encoder on GL thread
-        if (camera != null && camera.getEglCore() != null) {
+        // CPU engine: control-only recorder (no GL) + CPU frame pump. The GpuMosaicRecorder
+        // exists so the pipeline's recorder.startRecording()/stopRecording()/isRecording()
+        // call sites keep working (they delegate to the encoder); its drawFrame self-skips.
+        if (cpuEngine) {
+            if (recorder == null) {
+                recorder = (lastQuadrantStripOffsetX != null)
+                    ? new GpuMosaicRecorder(lastQuadrantStripOffsetX, encW, encH)
+                    : new GpuMosaicRecorder();
+                recorder.setSegmentRotatedListener(this::noteSegmentRotated);
+            }
+            CpuPanoRecorder cpu = buildCpuRecorder(encW, encH);
+            if (camera != null) {
+                camera.initCpuRecorder(recorder, cpu, encoder);
+            }
+            logger.info("Reinit: CPU recording engine wired (control recorder + CPU pump)");
+        } else if (camera != null && camera.getEglCore() != null) {
+            // GPU mode: drop any stale CPU recorder (e.g. CPU→GPU toggle) so the next
+            // camera (re)start uses the SurfaceTexture path.
+            camera.clearCpuRecorder();
             final Object initLock = new Object();
             final boolean[] initDone = {false};
             final Exception[] initError = {null};
@@ -1149,9 +1267,9 @@ public class GpuSurveillancePipeline {
                         // this code path because reinit only runs after init).
                         if (lastQuadrantStripOffsetX != null) {
                             logger.info("Reinit: rebuilding recorder with cached profile offsets ("
-                                + encoderWidth + "x" + encoderHeight + ")");
+                                + encW + "x" + encH + ")");
                             recorder = new GpuMosaicRecorder(
-                                lastQuadrantStripOffsetX, encoderWidth, encoderHeight);
+                                lastQuadrantStripOffsetX, encW, encH);
                         } else {
                             logger.warn("Reinit: no cached profile offsets — falling back to no-arg "
                                 + "GpuMosaicRecorder (Tang trims may be miss-sized)");
@@ -1221,6 +1339,27 @@ public class GpuSurveillancePipeline {
             (codecMimeType.contains("hevc") ? "H.265" : "H.264") +
             " @ " + (bitrate / 1_000_000) + " Mbps");
     }
+
+    /**
+     * Build the CPU frame pump for the byte-buffer encoder. Geometry mirrors the GPU mosaic:
+     * per-quadrant source strip offsets (fractions × native pano width) and the 2x2 output dims.
+     * Flips default to none (matching the validated on-car CPU capture); the native tiler is
+     * parameterized so orientation can be tuned as a constant change after a visual A/B.
+     */
+    private CpuPanoRecorder buildCpuRecorder(int encW, int encH) {
+        float[] fracs = (lastQuadrantStripOffsetX != null)
+            ? lastQuadrantStripOffsetX
+            : new float[]{ 0.75f, 0.50f, 0.00f, 0.25f };  // Seal legacy: TL=Front,TR=Right,BL=Rear,BR=Left
+        int panoW = encoderWidth * 2;  // native pano width (encoderWidth = cameraWidth/2)
+        int[] srcXoff = NativePanoProcessor.stripOffsetsToPixels(fracs, panoW);
+        int[] flipX = { 0, 0, 0, 0 };
+        int[] flipY = { 0, 0, 0, 0 };
+        int viewIndex = 0;  // cameraSurfaceMode (0 = mosaic on Seal/Atto/Tang)
+        // Per-tile aspect = output h/w = per-camera tile h/w (0.75 Seal, 0.5625 Tang) for the dewarp.
+        float aspect = encoderWidth > 0 ? (float) encoderHeight / (float) encoderWidth : 0.75f;
+        return new CpuPanoRecorder(encoder, encW, encH, srcXoff, flipX, flipY, viewIndex,
+                aspect, overlayEnabledConfig, telemetryCollector);
+    }
     
     /**
      * Initializes the complete GPU pipeline.
@@ -1285,10 +1424,18 @@ public class GpuSurveillancePipeline {
         String codecMimeType = config.getCodecMimeType();
         int bitrate = config.getEffectiveBitrate();
         int fps = loadTargetFps();
+        final boolean cpuEngine = "CPU".equals(
+            com.overdrive.app.config.UnifiedConfigManager.getRecordingEngine());
+        // Resolution scale (snapshot once so encoder + recorder match).
+        final int resScale = loadResolutionScale();
+        final int encW = scaleEncoderDim(encoderWidth, resScale);
+        final int encH = scaleEncoderDim(encoderHeight, resScale);
         logger.info("Creating encoder with config: " +
             (codecMimeType.contains("hevc") ? "H.265" : "H.264") +
-            " @ " + fps + "fps, " + (bitrate / 1_000_000) + " Mbps");
-        encoder = new HardwareEventRecorderGpu(encoderWidth, encoderHeight, fps, bitrate, codecMimeType);
+            " @ " + fps + "fps, " + (bitrate / 1_000_000) + " Mbps, "
+            + encW + "x" + encH + " (" + resScale + "% of native), engine="
+            + (cpuEngine ? "CPU" : "GPU"));
+        encoder = new HardwareEventRecorderGpu(encW, encH, fps, bitrate, codecMimeType);
 
         // Pre-load saved pre-record duration BEFORE encoder.init() so the
         // byte ring is sized correctly on first allocation. Mode-aware:
@@ -1332,6 +1479,11 @@ public class GpuSurveillancePipeline {
             logger.warn("Failed to pre-load config (will retry after init): " + e.getMessage());
         }
 
+        // CPU engine: byte-buffer NV12 input (no GPU input surface) before init().
+        if (cpuEngine) {
+            encoder.setByteBufferInput(true);
+        }
+
         encoder.init();
 
         // Wire the StorageManager cleanup gate (RC9). Field-deref lambda so
@@ -1359,7 +1511,7 @@ public class GpuSurveillancePipeline {
 
         // 2. Create GPU mosaic recorder (shared) with profile-driven viewport
         // and per-quadrant offsets. Tang gets 2560x1440 instead of 2560x1920.
-        recorder = new GpuMosaicRecorder(quadrantStripOffsetX, encoderWidth, encoderHeight);
+        recorder = new GpuMosaicRecorder(quadrantStripOffsetX, encW, encH);
         // Note: recorder.init() will be called after EGL context is created by camera
 
         // FIX (audit R1, RESIDUAL): stamp lastSegmentRotateMs on every
@@ -1829,6 +1981,16 @@ public class GpuSurveillancePipeline {
                 recordingMode = false;
             }
             
+            // CPU engine: register control-only recorder + CPU pump (no GL). The CPU recorder
+            // is started against the camera object in startCameraViaAvmReflection. Engine + dims
+            // are recomputed here since this callback runs outside init()'s local scope.
+            if ("CPU".equals(com.overdrive.app.config.UnifiedConfigManager.getRecordingEngine())) {
+                int rs = loadResolutionScale();
+                int cEncW = scaleEncoderDim(encoderWidth, rs);
+                int cEncH = scaleEncoderDim(encoderHeight, rs);
+                camera.initCpuRecorder(recorder, buildCpuRecorder(cEncW, cEncH), encoder);
+                logger.info("CPU recording engine wired (control recorder + CPU pump)");
+            } else
             // Initialize recorder on GL thread (CRITICAL: must be on GL thread!)
             if (camera.getEglCore() != null) {
                 camera.initRecorderOnGlThread(recorder, encoder);
@@ -3509,6 +3671,48 @@ public class GpuSurveillancePipeline {
     public int getBlindSpotViewMode() { return bsViewMode; }
     /** Current on-screen BS layer rect [x,y,w,h] (panel px); -1s if unresolved. */
     public int[] getBsGeometry() { int[] r = bsGeomRect; return new int[]{r[0], r[1], r[2], r[3]}; }
+    public boolean isBlindSpotReverseActive() { return bsReverseActive; }
+    public boolean isBlindSpotManualOverride() { return bsManualOverride; }
+    public String getBlindSpotTriggerSource() { return bsTriggerSource; }
+    public boolean isBlindSpotOdAvailable() { return bsOdAvailable; }
+    public double getBlindSpotSteeringAngleDeg() { return bsSteeringAngleDeg; }
+    public int getBlindSpotGear() { return bsCurrentGear; }
+
+    public void onGearChanged(int gear) {
+        if (gear != bsCurrentGear) {
+            logger.info("BS: gear changed to " + com.overdrive.app.monitor.GearMonitor.gearToString(gear));
+        }
+        bsCurrentGear = gear;
+    }
+
+    public void clearBlindSpotManualOverride() {
+        if (bsManualOverride) {
+            logger.info("BS: manual override cleared -> auto");
+        }
+        bsManualOverride = false;
+        bsTriggerSource = bsReverseActive ? "reverse_auto" : "none";
+    }
+
+    public void setBlindSpotManualViewMode(int mode) {
+        int resolved = resolveSupportedBsViewMode(mode);
+        if (!BlindSpotModeLogic.isSelectableManualView(resolved)) {
+            logger.warn("BS: ignoring unsupported manual view request mode=" + mode + " resolved=" + resolved);
+            return;
+        }
+        bsManualViewMode = resolved;
+        logger.info("BS: manual view requested mode=" + mode + " resolved=" + resolved
+            + " reverseActive=" + (bsCurrentGear == com.overdrive.app.monitor.GearMonitor.GEAR_R));
+        if (bsCurrentGear == com.overdrive.app.monitor.GearMonitor.GEAR_R) {
+            bsManualOverride = true;
+            bsTriggerSource = "reverse_manual";
+        }
+        setBlindSpotViewMode(resolved);
+    }
+
+    private int resolveSupportedBsViewMode(int mode) {
+        return BlindSpotModeLogic.resolveSupportedViewMode(
+            mode, bsOdAvailable || com.overdrive.app.daemon.CameraDaemon.isOdNativeLoaded());
+    }
 
     /**
      * Thrown by {@link #enableBlindSpot(int)} when the BS lane cannot arm yet
@@ -3534,13 +3738,24 @@ public class GpuSurveillancePipeline {
     }
 
     /**
-     * Switch the blind-spot lane between view 7 (Rear+Left) and 8 (Right+Rear).
-     * Cheap: just flips the scaler's side sign + view mode; no encoder restart.
-     * Re-applies the saved stitch calibration so the new side looks right.
+     * Switch the blind-spot lane between single-role views (1..4) and the
+     * stitched rear+side views (7/8). When the proprietary Od stitch is not
+     * available, 7/8 transparently fall back to plain left/right so reverse and
+     * forward-assist still remain usable on public builds.
      */
     public void setBlindSpotViewMode(int mode) {
-        if (mode != 7 && mode != 8) return;
+        mode = resolveSupportedBsViewMode(mode);
+        if (mode != 1 && mode != 2 && mode != 3 && mode != 4
+                && mode != 7 && mode != 8
+                && mode != 9 && mode != 10 && mode != 11 && mode != 12) return;
+        int previousMode = bsViewMode;
         bsViewMode = mode;
+        if (previousMode != mode) {
+            logger.info("BS: view mode " + previousMode + " -> " + mode
+                + " trigger=" + bsTriggerSource
+                + " reverse=" + bsReverseActive
+                + " manual=" + bsManualOverride);
+        }
         // Serialize the bsScaler snapshot + use under bsLifecycleLock so a
         // concurrent disableBlindSpot() (which holds the same lock while it nulls
         // bsScaler and posts scalerRef.release()) can't release the scaler between
@@ -3554,7 +3769,9 @@ public class GpuSurveillancePipeline {
             com.overdrive.app.streaming.GpuStreamScaler s = bsScaler;
             if (s != null) {
                 s.setViewMode(mode);          // sets side sign internally (7→-1, 8→+1)
-                applyBlindSpotCalibration(s);
+                if (mode == 7 || mode == 8) {
+                    applyBlindSpotCalibration(s);
+                }
             }
         } finally {
             bsLifecycleLock.unlock();
@@ -3580,6 +3797,37 @@ public class GpuSurveillancePipeline {
             }
         } catch (Throwable t) {
             logger.warn("blindspot calib apply failed: " + t.getMessage());
+        }
+    }
+
+    private void refreshBlindSpotRuntimeConfig(org.json.JSONObject bs) {
+        if (bs == null) return;
+        bsReverseEnabled = bs.optBoolean("reverseEnabled", true);
+        int threshold = bs.optInt("reverseAutoThresholdDeg", 90);
+        int hysteresis = bs.optInt("reverseAutoHysteresisDeg", 20);
+        bsReverseAutoThresholdDeg = Math.max(10, Math.min(threshold, 360));
+        bsReverseAutoHysteresisDeg = Math.max(0, Math.min(hysteresis, bsReverseAutoThresholdDeg - 1));
+        bsManualResetOnReverseExit = bs.optBoolean("manualResetOnReverseExit", true);
+    }
+
+    private int computeReverseAutoView(double steeringDeg) {
+        return BlindSpotModeLogic.computeReverseAutoView(
+            steeringDeg,
+            bsReverseAutoThresholdDeg,
+            bsReverseAutoHysteresisDeg,
+            bsViewMode,
+            bsOdAvailable || com.overdrive.app.daemon.CameraDaemon.isOdNativeLoaded());
+    }
+
+    private void applyBlindSpotGeometryMode(boolean reverseMode) {
+        if (bsReverseGeometryActive == reverseMode) return;
+        bsReverseGeometryActive = reverseMode;
+        logger.info("BS: geometry mode -> " + (reverseMode ? "reverse" : "forward"));
+        resolveBsGeometry(reverseMode);
+        com.overdrive.app.surveillance.BsNativeLayer layer = bsLayer;
+        if (layer != null && layer.isCreated() && bsLayerVisible) {
+            int[] g = bsGeomRect;
+            layer.setGeometry(g[0], g[1], g[2], g[3]);
         }
     }
 
@@ -3693,6 +3941,11 @@ public class GpuSurveillancePipeline {
         } catch (Throwable t) {
             logger.warn("BS: od init failed: " + t.getMessage());
         }
+        bsOdAvailable = com.overdrive.app.daemon.CameraDaemon.isOdNativeLoaded();
+        bsCurrentGear = com.overdrive.app.monitor.GearMonitor.getInstance().getCurrentGear();
+        bsTriggerSource = "none";
+        bsReverseActive = false;
+        bsReverseGeometryActive = false;
 
         boolean escoPath = (camera != null && camera.isUsingEscoSurfaceTexturePath());
         bsScaler.setCameraLayout(escoPath ? 3 : 0);
@@ -3762,8 +4015,11 @@ public class GpuSurveillancePipeline {
         }
 
         // Lock the scaler to the blind-spot view + apply calibration.
+        bsViewMode = resolveSupportedBsViewMode(bsViewMode);
         bsScaler.setViewMode(bsViewMode);
-        applyBlindSpotCalibration(bsScaler);
+        if (bsViewMode == 7 || bsViewMode == 8) {
+            applyBlindSpotCalibration(bsScaler);
+        }
 
         // Publish to the render loop's PASS 1C (no encoder on the native path —
         // PASS 1C skips drainEncoder when the encoder is null).
@@ -3773,7 +4029,7 @@ public class GpuSurveillancePipeline {
         // It stays HIDDEN until the turn-trigger / debug-preview shows it.
         // BS-ENABLE-004: position WITHOUT showing (single hidden-arm transaction)
         // to avoid a show-then-hide one-frame flash of an unrendered SC layer.
-        resolveBsGeometry();
+        resolveBsGeometry(false);
         if (bsLayer != null) {
             int[] g0 = bsGeomRect;
             if (bsLayerVisible) bsLayer.setGeometry(g0[0], g0[1], g0[2], g0[3]);
@@ -3827,7 +4083,7 @@ public class GpuSurveillancePipeline {
      *  recomputed correctly for whatever orientation the panel is in right now;
      *  falls back to a legacy absolute {x,y,w,h} if that's what's stored, then to
      *  a default top-right card. Records the panel size for rotation detection. */
-    private void resolveBsGeometry() {
+    private void resolveBsGeometry(boolean reverseMode) {
         try {
             android.content.Context ctx = savedContext;
             if (ctx == null) ctx = com.overdrive.app.daemon.CameraDaemon.getAppContext();
@@ -3837,7 +4093,11 @@ public class GpuSurveillancePipeline {
             bsLastPanelW = panel.x; bsLastPanelH = panel.y;
 
             org.json.JSONObject bs = com.overdrive.app.config.UnifiedConfigManager.getBlindSpot();
-            org.json.JSONObject g = (bs != null) ? bs.optJSONObject("geometry") : null;
+            org.json.JSONObject g = null;
+            if (bs != null) {
+                g = reverseMode ? bs.optJSONObject("reverseGeometry") : bs.optJSONObject("geometry");
+                if (g == null && reverseMode) g = bs.optJSONObject("geometry");
+            }
 
             // BS-GEO-1/5: decide preset-vs-absolute by WHAT IS PERSISTED, not by
             // the bsSizePct field default (which is always >0, making presetRect
@@ -3846,20 +4106,26 @@ public class GpuSurveillancePipeline {
             int[] r;
             if (g != null && g.has("sizePct")) {
                 // Preset form (orientation-safe): recompute px from the live panel.
-                bsSizePct = g.optInt("sizePct", bsSizePct);
-                if (g.has("corner")) bsCorner = g.optString("corner", bsCorner);
-                r = presetRect(panel);
+                int sizePct = g.optInt("sizePct", reverseMode ? 56 : bsSizePct);
+                String corner = g.optString("corner", reverseMode ? "tr" : bsCorner);
+                if (!reverseMode) {
+                    bsSizePct = sizePct;
+                    bsCorner = corner;
+                }
+                r = presetRect(panel, sizePct, corner);
             } else if (g != null && g.has("x") && g.has("w")) {
                 // Absolute form: honour the stored rect, clamped to the live panel.
                 r = clampBsRect(g.optInt("x"), g.optInt("y"), g.optInt("w"), g.optInt("h"));
             } else {
                 // Nothing persisted → default ~40% panel width card, 4:3, top-right.
-                int defW = Math.max(320, (int) (panel.x * 0.40));
+                double defaultPct = reverseMode ? 0.56 : 0.40;
+                int defW = Math.max(320, (int) (panel.x * defaultPct));
                 int defH = (int) (defW * (double) BS_HEIGHT / BS_WIDTH);
                 r = clampBsRect(panel.x - defW - 24, 24, defW, defH);
             }
             if (r == null) {   // presetRect defensive null
-                int defW = Math.max(320, (int) (panel.x * 0.40));
+                double defaultPct = reverseMode ? 0.56 : 0.40;
+                int defW = Math.max(320, (int) (panel.x * defaultPct));
                 int defH = (int) (defW * (double) BS_HEIGHT / BS_WIDTH);
                 r = clampBsRect(panel.x - defW - 24, 24, defW, defH);
             } else {
@@ -3923,15 +4189,15 @@ public class GpuSurveillancePipeline {
     /** Recompute the px rect from the current size%/corner preset + LIVE panel.
      *  Called on enable and on orientation change so the card stays correctly
      *  placed in both portrait and landscape. Returns [x,y,w,h] or null. */
-    private int[] presetRect(android.graphics.Point panel) {
-        if (bsSizePct <= 0) return null;
-        int p = Math.max(15, Math.min(bsSizePct, 90));
+    private int[] presetRect(android.graphics.Point panel, int sizePct, String corner) {
+        if (sizePct <= 0) return null;
+        int p = Math.max(15, Math.min(sizePct, 90));
         int w = (int) (panel.x * (p / 100.0));
         int h = (int) (w * (double) BS_HEIGHT / BS_WIDTH);
         int inset = 24;
-        String corner = (bsCorner != null) ? bsCorner : "tr";
-        boolean right = corner.endsWith("r");
-        boolean bottom = corner.startsWith("b");
+        String useCorner = (corner != null) ? corner : "tr";
+        boolean right = useCorner.endsWith("r");
+        boolean bottom = useCorner.startsWith("b");
         int x = right ? panel.x - w - inset : inset;
         int y = bottom ? panel.y - h - inset : inset;
         return new int[]{x, y, w, h};
@@ -3966,6 +4232,8 @@ public class GpuSurveillancePipeline {
     /** Show/hide the BS layer (turn-trigger / debug-preview gate). */
     public void setBlindSpotVisible(boolean visible) {
         bsLayerVisible = visible;
+        logger.info("BS: layer visibility -> " + visible + " trigger=" + bsTriggerSource
+            + " view=" + bsViewMode);
         com.overdrive.app.surveillance.BsNativeLayer layer = bsLayer;
         if (layer == null || !layer.isCreated()) return;
         if (visible) { int[] g = bsGeomRect; layer.setGeometry(g[0], g[1], g[2], g[3]); }
@@ -4010,7 +4278,7 @@ public class GpuSurveillancePipeline {
                     android.graphics.Point panel =
                         com.overdrive.app.surveillance.BsNativeLayer.displaySize(ctx);
                     if (panel.x != bsLastPanelW || panel.y != bsLastPanelH) {
-                        resolveBsGeometry();   // updates bsGeomRect + bsLastPanel*
+                        resolveBsGeometry(bsReverseGeometryActive);   // updates bsGeomRect + bsLastPanel*
                         if (bsLayerVisible && bsLayer != null) {
                             int[] g = bsGeomRect;
                             bsLayer.setGeometry(g[0], g[1], g[2], g[3]);
@@ -4020,13 +4288,67 @@ public class GpuSurveillancePipeline {
             } catch (Throwable ignored) {}
 
             org.json.JSONObject bs = com.overdrive.app.config.UnifiedConfigManager.getBlindSpot();
+            refreshBlindSpotRuntimeConfig(bs);
             boolean debugPreview = bs.optBoolean("debugPreview", false);
             if (debugPreview) {
                 int want = bs.optInt("debugView", 7) == 8 ? 8 : 7;
+                if (!"debug".equals(bsTriggerSource) || !bsLayerVisible || want != bsViewMode) {
+                    logger.info("BS: debug preview active -> view=" + want);
+                }
                 if (want != bsViewMode) setBlindSpotViewMode(want);
+                bsTriggerSource = "debug";
                 if (!bsLayerVisible) setBlindSpotVisible(true);
                 return;
             }
+            boolean reverseNow = bsReverseEnabled
+                && bsCurrentGear == com.overdrive.app.monitor.GearMonitor.GEAR_R;
+            if (!reverseNow && bsReverseActive) {
+                logger.info("BS: reverse session ended (manual=" + bsManualOverride
+                    + ", resetOnExit=" + bsManualResetOnReverseExit + ")");
+                bsManualOverride = BlindSpotModeLogic.clearManualOverrideOnReverseExit(
+                    bsManualOverride, bsManualResetOnReverseExit);
+                if (!bsManualOverride) bsManualViewMode = 3;
+                applyBlindSpotGeometryMode(false);
+            }
+            bsReverseActive = reverseNow;
+
+            if (reverseNow) {
+                if (!"reverse_manual".equals(bsTriggerSource) && !"reverse_auto".equals(bsTriggerSource)) {
+                    logger.info("BS: reverse session started");
+                }
+                double steering = com.overdrive.app.byd.BydDataCollector.getInstance().readSteeringNow();
+                bsSteeringAngleDeg = steering;
+                int desired;
+                if (bsManualOverride) {
+                    desired = bsManualViewMode;
+                    bsTriggerSource = "reverse_manual";
+                    logger.debug("BS: reverse manual keep view=" + desired);
+                } else {
+                    if (Double.isNaN(steering)) {
+                        if (!bsLastSteeringUnavailableLogged) {
+                            logger.warn("BS: steering unavailable in reverse -> falling back to rear view");
+                            bsLastSteeringUnavailableLogged = true;
+                        }
+                    } else {
+                        bsLastSteeringUnavailableLogged = false;
+                    }
+                    desired = computeReverseAutoView(steering);
+                    bsTriggerSource = "reverse_auto";
+                    if (desired != bsViewMode) {
+                        logger.info("BS: reverse auto select view=" + desired
+                            + " steeringDeg=" + steering
+                            + " threshold=" + bsReverseAutoThresholdDeg
+                            + " hysteresis=" + bsReverseAutoHysteresisDeg);
+                    }
+                }
+                applyBlindSpotGeometryMode(true);
+                desired = resolveSupportedBsViewMode(desired);
+                if (desired != bsViewMode) setBlindSpotViewMode(desired);
+                if (!bsLayerVisible) setBlindSpotVisible(true);
+                bsLastTurnOnMs = android.os.SystemClock.elapsedRealtime();
+                return;
+            }
+            bsSteeringAngleDeg = Double.NaN;
             // Turn-gated: daemon owns the light HAL. readTurnNow packs bit0=L,bit1=R.
             int packed = com.overdrive.app.byd.BydDataCollector.getInstance().readTurnNow();
             boolean leftOn = packed > 0 && (packed & 0x1) != 0;
@@ -4035,10 +4357,18 @@ public class GpuSurveillancePipeline {
             long now = android.os.SystemClock.elapsedRealtime();
             if (side != 0) {
                 bsLastTurnOnMs = now;
+                side = resolveSupportedBsViewMode(side);
+                if (!"turn".equals(bsTriggerSource) || side != bsViewMode || !bsLayerVisible) {
+                    logger.info("BS: turn trigger -> view=" + side
+                        + " leftOn=" + leftOn + " rightOn=" + rightOn);
+                }
                 if (side != bsViewMode) setBlindSpotViewMode(side);
+                bsTriggerSource = "turn";
                 if (!bsLayerVisible) setBlindSpotVisible(true);
             } else if (bsLayerVisible && (now - bsLastTurnOnMs) >= BS_OFF_DEBOUNCE_MS) {
+                logger.info("BS: hiding overlay after turn debounce");
                 setBlindSpotVisible(false);
+                bsTriggerSource = "none";
             }
         } catch (Throwable t) {
             logger.debug("bsTurnTick: " + t.getMessage());
@@ -4051,6 +4381,11 @@ public class GpuSurveillancePipeline {
             if (!blindSpotEnabled) return;
             logger.info("BS: disabling blind-spot lane...");
             blindSpotEnabled = false;
+            bsReverseActive = false;
+            bsManualOverride = false;
+            bsTriggerSource = "none";
+            bsSteeringAngleDeg = Double.NaN;
+            bsReverseGeometryActive = false;
             stopBsTurnLoop();   // stop the daemon turn-trigger before teardown
 
             // Detach from render loop FIRST so PASS 1C stops blitting the

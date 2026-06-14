@@ -230,6 +230,7 @@ object UnifiedConfigManager {
         // legacy 4-strip layout; dilink4 cars get a clean 2x2 from the HAL
         // already and the recorder's shader gates the dewarp accordingly.
         if (!recording.has("rectifyStrength")) recording.put("rectifyStrength", 0)
+        if (!recording.has("resolutionScale")) recording.put("resolutionScale", 100)  // % of native (100/75/50)
         
         // Streaming defaults
         if (!streaming.has("quality")) streaming.put("quality", "MEDIUM")
@@ -265,10 +266,17 @@ object UnifiedConfigManager {
         if (!proximityGuard.has("preRecordSeconds")) proximityGuard.put("preRecordSeconds", 5)
         if (!proximityGuard.has("postRecordSeconds")) proximityGuard.put("postRecordSeconds", 10)
 
-        // Blind Spot overlay defaults. `enabled` gates the indicator-triggered
-        // native overlay; the 6 numerics are the dialed-in stitch calibration
-        // for this car (rear+side panorama). See BlindSpotOverlayService.
+        // Blind Spot overlay defaults. `enabled` gates the native overlay; it
+        // still pops on turn signals, and reverse can additionally auto-show a
+        // larger reverse/parking view with steering-driven side selection.
+        // Geometry is split:
+        //   - geometry        forward turn-signal card
+        //   - reverseGeometry reverse/parking card
         if (!blindspot.has("enabled")) blindspot.put("enabled", false)
+        if (!blindspot.has("reverseEnabled")) blindspot.put("reverseEnabled", true)
+        if (!blindspot.has("reverseAutoThresholdDeg")) blindspot.put("reverseAutoThresholdDeg", 90)
+        if (!blindspot.has("reverseAutoHysteresisDeg")) blindspot.put("reverseAutoHysteresisDeg", 20)
+        if (!blindspot.has("manualResetOnReverseExit")) blindspot.put("manualResetOnReverseExit", true)
         if (!blindspot.has("rearFov")) blindspot.put("rearFov", 1.66)
         if (!blindspot.has("sideFov")) blindspot.put("sideFov", 1.98)
         if (!blindspot.has("yaw")) blindspot.put("yaw", 1.23)
@@ -279,6 +287,11 @@ object UnifiedConfigManager {
         if (!blindspot.has("projExp")) blindspot.put("projExp", 1.0)
         if (!blindspot.has("rearRoll")) blindspot.put("rearRoll", 0.0)
         if (!blindspot.has("rearPitch")) blindspot.put("rearPitch", 0.0)
+        val reverseGeometry = blindspot.optJSONObject("reverseGeometry") ?: JSONObject().also {
+            blindspot.put("reverseGeometry", it)
+        }
+        if (!reverseGeometry.has("sizePct")) reverseGeometry.put("sizePct", 56)
+        if (!reverseGeometry.has("corner")) reverseGeometry.put("corner", "tr")
 
         // Telemetry Overlay defaults.
         //
@@ -640,6 +653,44 @@ object UnifiedConfigManager {
         return updateValues("recording", mapOf(
             "rectifyStrength" to strength.coerceIn(0, 100)
         ))
+    }
+
+    /**
+     * Recording resolution scale as a percent of native (100 = 2560x1920 on
+     * Seal, 75 = 1920x1440, 50 = 1280x960). Shared by recording + surveillance.
+     * Any value other than 75/50 reads back as 100 (native). Lowering it is the
+     * primary lever to cut Adreno GPU load (the per-frame mosaic retile).
+     */
+    @JvmStatic
+    fun getResolutionScale(): Int {
+        val raw = getRecording().optInt("resolutionScale", 100)
+        return if (raw == 50 || raw == 75) raw else 100
+    }
+
+    /** Set the shared recording/surveillance resolution scale (100/75/50). */
+    @JvmStatic
+    fun setResolutionScale(scale: Int): Boolean {
+        val safe = if (scale == 50 || scale == 75) scale else 100
+        return updateValues("recording", mapOf("resolutionScale" to safe))
+    }
+
+    /**
+     * Recording engine: "GPU" (default, Adreno mosaic shader) or "CPU" (off-GPU
+     * NV21 callback + native CPU retile). CPU mode leaves the Adreno idle so the
+     * head-unit UI (keyboard, navigator, reverse cam) stops lagging while driving.
+     * Any value other than "CPU" reads back as "GPU".
+     */
+    @JvmStatic
+    fun getRecordingEngine(): String {
+        val raw = getRecording().optString("recordingEngine", "GPU").uppercase()
+        return if (raw == "CPU") "CPU" else "GPU"
+    }
+
+    /** Set the recording engine ("GPU" or "CPU"). */
+    @JvmStatic
+    fun setRecordingEngine(engine: String): Boolean {
+        val safe = if (engine.uppercase() == "CPU") "CPU" else "GPU"
+        return updateValues("recording", mapOf("recordingEngine" to safe))
     }
     
     /**

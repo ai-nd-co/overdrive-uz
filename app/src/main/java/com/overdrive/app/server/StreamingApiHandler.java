@@ -187,6 +187,14 @@ public class StreamingApiHandler {
             handleBsStatus(out);
             return true;
         }
+        if (path.equals("/api/bs/state")) {
+            handleBsState(out);
+            return true;
+        }
+        if (path.equals("/api/bs/auto")) {
+            handleBsAuto(out);
+            return true;
+        }
         if (path.startsWith("/api/bs/view/")) {
             int mode;
             try { mode = Integer.parseInt(path.substring(13)); }
@@ -260,6 +268,41 @@ public class StreamingApiHandler {
         HttpResponse.sendJson(out, response.toString());
     }
 
+    private static void handleBsState(OutputStream out) throws Exception {
+        GpuSurveillancePipeline pipeline = CameraDaemon.getGpuPipeline();
+        JSONObject response = new JSONObject();
+        response.put("success", true);
+        response.put("enabled", pipeline != null && pipeline.isBlindSpotEnabled());
+        response.put("running", pipeline != null && pipeline.isRunning());
+        response.put("visible", pipeline != null && pipeline.isBlindSpotEnabled()
+            && !"none".equals(pipeline.getBlindSpotTriggerSource()));
+        response.put("currentView", pipeline != null ? pipeline.getBlindSpotViewMode() : 7);
+        response.put("manualOverride", pipeline != null && pipeline.isBlindSpotManualOverride());
+        response.put("triggerSource", pipeline != null ? pipeline.getBlindSpotTriggerSource() : "none");
+        response.put("reverseActive", pipeline != null && pipeline.isBlindSpotReverseActive());
+        response.put("odAvailable", pipeline != null && pipeline.isBlindSpotOdAvailable());
+        response.put("gear", pipeline != null ? pipeline.getBlindSpotGear() : com.overdrive.app.monitor.GearMonitor.GEAR_P);
+        double steering = pipeline != null ? pipeline.getBlindSpotSteeringAngleDeg() : Double.NaN;
+        response.put("steeringAngle", Double.isNaN(steering) ? JSONObject.NULL : steering);
+        response.put("native", true);
+        HttpResponse.sendJson(out, response.toString());
+    }
+
+    private static void handleBsAuto(OutputStream out) throws Exception {
+        GpuSurveillancePipeline pipeline = CameraDaemon.getGpuPipeline();
+        if (pipeline == null) {
+            HttpResponse.sendJsonError(out, Messages.get("errors.streaming_pipeline_not_available"));
+            return;
+        }
+        CameraDaemon.log("BS API: /api/bs/auto");
+        pipeline.clearBlindSpotManualOverride();
+        JSONObject response = new JSONObject();
+        response.put("success", true);
+        response.put("manualOverride", false);
+        response.put("view", pipeline.getBlindSpotViewMode());
+        HttpResponse.sendJson(out, response.toString());
+    }
+
     /**
      * GET/POST /api/bs/geometry[/x/y/w/h] — set the on-screen rect (panel pixels)
      * of the native SurfaceControl blind-spot layer. SurfaceControl layers have no
@@ -313,8 +356,10 @@ public class StreamingApiHandler {
 
     private static void handleBsView(OutputStream out, int mode) throws Exception {
         GpuSurveillancePipeline pipeline = CameraDaemon.getGpuPipeline();
-        if (pipeline == null || (mode != 7 && mode != 8)) {
-            HttpResponse.sendJsonError(out, "blind-spot view must be 7 or 8");
+        if (pipeline == null || (mode != 1 && mode != 2 && mode != 3
+                && mode != 4 && mode != 7 && mode != 8
+                && mode != 9 && mode != 10 && mode != 11 && mode != 12)) {
+            HttpResponse.sendJsonError(out, "blind-spot view must be 1, 2, 3, 4, 7, 8, 9, 10, 11, or 12");
             return;
         }
         // CRITICAL (DEFECT-B): never report success while the BS lane is still
@@ -341,10 +386,12 @@ public class StreamingApiHandler {
             HttpResponse.sendJson(out, pending.toString());
             return;
         }
-        pipeline.setBlindSpotViewMode(mode);
+        CameraDaemon.log("BS API: /api/bs/view/" + mode);
+        pipeline.setBlindSpotManualViewMode(mode);
         JSONObject response = new JSONObject();
         response.put("success", true);
-        response.put("view", mode);
+        response.put("view", pipeline.getBlindSpotViewMode());
+        response.put("manualOverride", pipeline.isBlindSpotManualOverride());
         HttpResponse.sendJson(out, response.toString());
     }
 

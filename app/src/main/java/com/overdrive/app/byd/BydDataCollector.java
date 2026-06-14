@@ -477,6 +477,27 @@ public class BydDataCollector {
         }
     }
 
+    /**
+     * Read steering wheel angle inline (no background scheduler). Returns degrees
+     * in the BYD SDK's usual [-780, 780] range, or NaN if the bodywork device is
+     * unavailable / the getter fails.
+     */
+    public double readSteeringNow() {
+        if (bodyworkDevice == null) return Double.NaN;
+        try {
+            Object steering = BydDeviceHelper.callGetter(bodyworkDevice, "getSteeringWheelValue", 1);
+            if (steering instanceof Number) {
+                double angle = ((Number) steering).doubleValue();
+                if (!Double.isNaN(angle) && angle >= -780.0 && angle <= 780.0) {
+                    return angle;
+                }
+            }
+        } catch (Throwable t) {
+            logger.debug("readSteeringNow error: " + t.getMessage());
+        }
+        return Double.NaN;
+    }
+
     private void startPolling() {
         pollScheduler = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "BydDataPoll");

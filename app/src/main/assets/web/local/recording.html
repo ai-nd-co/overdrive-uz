@@ -525,6 +525,35 @@
                                 </div>
                             </div>
                         </div>
+                        <div class="setting-row">
+                            <div class="setting-info">
+                                <div class="setting-name">
+                                    <span data-i18n="recording.resolution">Resolution</span>
+                                </div>
+                                <div class="setting-desc" data-i18n="recording.resolution_desc">Lower resolution is the single biggest lever to cut GPU load and tablet lag. Shared by recording &amp; surveillance.</div>
+                            </div>
+                            <div class="setting-control">
+                                <div class="btn-group" id="resolutionBtns">
+                                    <button class="btn-toggle active" data-value="100" onclick="RecSettings.setResolutionScale(100)" data-i18n="recording.res_native">Native</button>
+                                    <button class="btn-toggle" data-value="75" onclick="RecSettings.setResolutionScale(75)">1920×1440</button>
+                                    <button class="btn-toggle" data-value="50" onclick="RecSettings.setResolutionScale(50)">1280×960</button>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="setting-row">
+                            <div class="setting-info">
+                                <div class="setting-name">
+                                    <span data-i18n="recording.engine">Recording engine</span>
+                                </div>
+                                <div class="setting-desc" data-i18n="recording.engine_desc">CPU mode retiles the cameras off the GPU, so the keyboard, navigator and reverse camera stop lagging while driving. GPU is the original path.</div>
+                            </div>
+                            <div class="setting-control">
+                                <div class="btn-group" id="recordingEngineBtns">
+                                    <button class="btn-toggle active" data-value="GPU" onclick="RecSettings.setRecordingEngine('GPU')" data-i18n="recording.engine_gpu">GPU</button>
+                                    <button class="btn-toggle" data-value="CPU" onclick="RecSettings.setRecordingEngine('CPU')" data-i18n="recording.engine_cpu">CPU (low-lag)</button>
+                                </div>
+                            </div>
+                        </div>
                         <div class="info-box">
                             <div class="info-row">
                                 <span class="label" data-i18n="recording.active_estimate">At your settings</span>

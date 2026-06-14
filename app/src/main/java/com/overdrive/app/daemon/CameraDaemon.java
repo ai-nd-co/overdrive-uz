@@ -190,6 +190,7 @@ public class CameraDaemon {
     // documents the contract and protects future refactors that might read
     // it before the writing thread starts a worker.
     private static volatile String deviceId = "unknown";
+    private static volatile boolean odNativeLoaded = false;
     
     // ==================== ABRP TELEMETRY ====================
     // All four below are volatile for the same reason as gpuPipeline /
@@ -3694,7 +3695,16 @@ public class CameraDaemon {
             log("RecordingModeManager not initialized - gear change ignored");
         }
 
+        com.overdrive.app.surveillance.GpuSurveillancePipeline pipeline = gpuPipeline;
+        if (pipeline != null) {
+            pipeline.onGearChanged(gear);
+        }
+
         if (tripAnalyticsManager != null) tripAnalyticsManager.onGearChanged(gear);
+    }
+
+    public static boolean isOdNativeLoaded() {
+        return odNativeLoaded;
     }
     
     /**
@@ -4444,6 +4454,11 @@ public class CameraDaemon {
                 log("WARN: Surveillance library NOT available: " +
                     com.overdrive.app.surveillance.NativeMotion.getLoadError());
             }
+            // CPU recording engine shares libsurveillance.so — mark it loaded via the same
+            // explicit path so NativePanoProcessor.isLibraryLoaded() reports true for the daemon.
+            if (nativeLibDir != null && !com.overdrive.app.camera.NativePanoProcessor.isLibraryLoaded()) {
+                com.overdrive.app.camera.NativePanoProcessor.tryLoadLibrary(nativeLibDir);
+            }
         } else {
             log("Surveillance library already loaded");
         }
@@ -4454,6 +4469,7 @@ public class CameraDaemon {
         // stitch shader gets all-zero coefficients → black blind-spot stream.
         if (nativeLibDir != null) {
             boolean odLoaded = com.overdrive.app.od.Od.tryLoadLibrary(nativeLibDir);
+            odNativeLoaded = odLoaded;
             log("od native lib loaded (daemon): " + odLoaded);
         }
     }

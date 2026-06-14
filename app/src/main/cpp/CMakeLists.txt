@@ -55,6 +55,8 @@ set(SURVEILLANCE_SOURCES
     # Camera/EGL: AHardwareBuffer → EGLImage → GL_TEXTURE_EXTERNAL_OES
     # binding for the ImageReader-based zero-copy camera path.
     camera/HardwareBufferTextureBinder.cpp
+    # CPU recording engine: NV21 pano → NV12 2x2 mosaic retile (off the GPU).
+    camera/pano_processor.cpp
 )
 
 add_library(surveillance SHARED ${SURVEILLANCE_SOURCES})
@@ -127,3 +129,11 @@ else()
     target_compile_options(surveillance PRIVATE -O3 -ffast-math)
     message(STATUS "NEON not available for ${ANDROID_ABI}")
 endif()
+
+# ==================== pano_processor: precise math, no auto-vectorize ====================
+# The CPU dewarp does per-pixel float math + a data-dependent bilinear gather. The lib-wide
+# -O3 -ffast-math + NEON auto-vectorization miscompiles it (collapses the vertical sample,
+# producing column-constant stripes). The integer-indexed tile/overlay paths are unaffected.
+# Compile this one file with precise FP and vectorization off; cost is negligible (idle cores).
+set_source_files_properties(camera/pano_processor.cpp PROPERTIES
+    COMPILE_OPTIONS "-fno-fast-math;-fno-unsafe-math-optimizations;-fno-vectorize;-fno-slp-vectorize")

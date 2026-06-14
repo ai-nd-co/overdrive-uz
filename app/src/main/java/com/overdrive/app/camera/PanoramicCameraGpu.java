@@ -232,6 +232,10 @@ public class PanoramicCameraGpu {
     
     // Consumers
     private GpuMosaicRecorder recorder;
+    // CPU recording engine (Architecture A): when non-null, the camera registers an NV21 preview
+    // callback alongside the SurfaceTexture and this recorder tiles+feeds the byte-buffer encoder
+    // off the GPU. Null in GPU mode. Set via setCpuRecorder()/initCpuRecorder().
+    private volatile CpuPanoRecorder cpuRecorder;
     private HardwareEventRecorderGpu encoder;  // Direct encoder reference for draining
     // Volatile so the GL render loop's snapshot read at drawFrame's
     // top-of-loop sees stream-disable's null-write atomically. Without
@@ -893,12 +897,43 @@ public class PanoramicCameraGpu {
      * @param recorder GPU mosaic recorder to initialize
      * @param encoder Hardware encoder providing the input surface
      */
+    /**
+     * CPU recording engine registration (Architecture A). No GL init: the control-only recorder
+     * (drawFrame self-skips) handles the pipeline's recording-control calls, and {@code cpu} is
+     * started in {@link #startCameraViaAvmReflection} to tile+feed the byte-buffer encoder off-GPU.
+     * Fires the recorder-ready callback synchronously since there is no GL setup to await.
+     */
+    public void initCpuRecorder(GpuMosaicRecorder controlRecorder, CpuPanoRecorder cpu,
+                                HardwareEventRecorderGpu encoder) {
+        this.encoder = encoder;
+        this.recorder = controlRecorder;
+        this.cpuRecorder = cpu;
+        if (controlRecorder != null) {
+            controlRecorder.attachEncoderForControl(encoder);
+        }
+        logger.info("CPU recorder registered (control-only GPU recorder, no GL surface)");
+        if (recorderInitCallback != null) {
+            recorderInitCallback.run();
+        }
+    }
+
+    /** GPU mode: drop any CPU recorder so the next camera (re)start uses the SurfaceTexture path. */
+    public void clearCpuRecorder() {
+        CpuPanoRecorder old = this.cpuRecorder;
+        this.cpuRecorder = null;
+        if (old != null) {
+            try { old.stop(); } catch (Throwable t) { logger.warn("clearCpuRecorder stop: " + t.getMessage()); }
+        }
+    }
+
     public void initRecorderOnGlThread(GpuMosaicRecorder recorder, HardwareEventRecorderGpu encoder) {
         if (glHandler == null) {
             logger.error( "GL thread not started");
             return;
         }
-        
+
+        // GPU mode: ensure no stale CPU recorder from a previous CPU session.
+        this.cpuRecorder = null;
         // Store encoder reference for draining in render loop
         this.encoder = encoder;
         
@@ -1043,6 +1078,16 @@ public class PanoramicCameraGpu {
      *  previewIndex comes from cameraSurfaceMode (0=mosaic, 1-4=quadrant).
      *  Caller must have just opened the camera (cameraObj != null). */
     private void attachSurfaceTextureToCamera(int cameraId) throws Exception {
+        attachSurfaceTextureToCamera(cameraId, true);
+    }
+
+    /**
+     * @param startPreviewNow when false, attaches the texture (addTexture/setTexture) but does NOT
+     *   call startPreview — used by the CPU engine so {@code CpuPanoRecorder.start} can do
+     *   setPreviewCallback → startPreview → enablePreviewCallback in one sequence, activating both
+     *   the texture sink (for AI/live-view) and the NV21 callback sink (for recording) together.
+     */
+    private void attachSurfaceTextureToCamera(int cameraId, boolean startPreviewNow) throws Exception {
         if (cameraObj == null) {
             throw new IllegalStateException("attachSurfaceTextureToCamera with null cameraObj");
         }
@@ -1084,12 +1129,17 @@ public class PanoramicCameraGpu {
         mSetTexture.setAccessible(true);
         mSetTexture.invoke(cameraObj, cameraSurfaceTexture, previewIndex);
 
-        Method mStart = avmClass.getDeclaredMethod("startPreview");
-        mStart.setAccessible(true);
-        Object startResult = mStart.invoke(cameraObj);
-        logger.info("Esco-path attached: addTexture+setTexture(idx=" + previewIndex
-            + ") + startPreview → " + startResult
-            + " (cameraId=" + cameraId + ")");
+        if (startPreviewNow) {
+            Method mStart = avmClass.getDeclaredMethod("startPreview");
+            mStart.setAccessible(true);
+            Object startResult = mStart.invoke(cameraObj);
+            logger.info("Esco-path attached: addTexture+setTexture(idx=" + previewIndex
+                + ") + startPreview → " + startResult
+                + " (cameraId=" + cameraId + ")");
+        } else {
+            logger.info("Esco-path attached: addTexture+setTexture(idx=" + previewIndex
+                + ") startPreview DEFERRED to CPU recorder (cameraId=" + cameraId + ")");
+        }
 
         // Re-arm the first-frame transform-matrix log so we print it on the
         // next frame after every (re)attach, not just the very first
@@ -1242,6 +1292,11 @@ public class PanoramicCameraGpu {
             detachSurfaceTextureFromCamera(cam);
             // Steps 3+4 — null callback proxies on the AVMCamera.
             clearAvmCameraCallbacks(cam);
+        }
+        // CPU engine: stop the NV21 callback + tiling worker before the HAL close.
+        CpuPanoRecorder localCpu = cpuRecorder;
+        if (localCpu != null) {
+            try { localCpu.stop(); } catch (Throwable t) { logger.warn("cpuRecorder.stop failed: " + t.getMessage()); }
         }
         // Steps 5+6 (and disablePreviewCallback in legacy compat).
         BydCameraCoordinator.closeCamera(cam, cameraSurfaceMode);
@@ -1633,7 +1688,26 @@ public class PanoramicCameraGpu {
             cameraCoordinator.setupEventCallback(cameraObj);
         }
 
-        if (USE_ESCO_SURFACE_TEXTURE_PATH) {
+        CpuPanoRecorder localCpu = cpuRecorder;
+        if (localCpu != null) {
+            // CPU recording engine (Architecture A, validated on-car): attach the SAME texture
+            // sink the GPU path uses for the light consumers (AI/live-view/blind-spot) — esco
+            // SurfaceTexture OR legacy ImageReader, whichever this vehicle uses — but DEFER
+            // startPreview, then let the CPU recorder do setPreviewCallback → startPreview →
+            // enablePreviewCallback. The single startPreview activates BOTH sinks. The heavy GPU
+            // mosaic pass is gone (the control-only recorder's drawFrame self-skips).
+            if (USE_ESCO_SURFACE_TEXTURE_PATH) {
+                attachSurfaceTextureToCamera(cameraId, false);
+            } else {
+                Method mAddSurface = avmClass.getDeclaredMethod("addPreviewSurface", Surface.class, int.class);
+                mAddSurface.setAccessible(true);
+                mAddSurface.invoke(cameraObj, cameraSurface, cameraSurfaceMode);
+                logger.info("CPU mode: ImageReader consumer attached (startPreview deferred)");
+            }
+            Class<?> cbIface = Class.forName("android.hardware.AVMCamera$IPreviewCallback");
+            localCpu.start(cameraObj, avmClass, cbIface);
+            logger.info("CPU recording engine wired (texture + NV21 callback, cameraId=" + cameraId + ")");
+        } else if (USE_ESCO_SURFACE_TEXTURE_PATH) {
             // esco path: addTexture(st, idx) + setTexture(st, idx) + startPreview.
             // attachSurfaceTextureToCamera does all three; cameraSurfaceMode is
             // the previewIndex (0=mosaic on byd_apa/apa HAL).

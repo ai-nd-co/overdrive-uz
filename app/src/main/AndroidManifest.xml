@@ -415,6 +415,14 @@
             android:foregroundServiceType="specialUse|dataSync"
             android:exported="true" />
 
+        <!-- Reverse/parking control strip for the native blind-spot lane. Video
+             stays daemon-side; this is touch input only (AUTO / REAR / LEFT /
+             RIGHT / FRONT / stitched presets) shown during reverse/debug use. -->
+        <service
+            android:name="com.overdrive.app.roadsense.overlay.BlindSpotControlStripService"
+            android:foregroundServiceType="specialUse"
+            android:exported="false" />
+
 
         <!-- Status Overlay Service - Floating recording/trip status indicator -->
         <service

@@ -17,6 +17,8 @@ BYD.recording = {
         // index.html — recording settings page no longer renders it.
         recordingCodec: 'H264',
         cameraFps: 15,
+        resolutionScale: 100,
+        recordingEngine: 'GPU',
         // Server-supplied for UI dynamic rendering (filled by loadConfig):
         cameraFpsActual: null,
         cameraFpsClampNote: null,
@@ -139,6 +141,8 @@ BYD.recording = {
                     this.config.recordingQuality = data.recordingQuality || 'STANDARD';
                     this.config.recordingCodec = data.recordingCodec || 'H264';
                     this.config.cameraFps = data.cameraFps || 15;
+                    this.config.resolutionScale = data.resolutionScale || 100;
+                    this.config.recordingEngine = data.recordingEngine || 'GPU';
                     this.config.cameraFpsActual = data.cameraFpsActual || null;
                     this.config.cameraFpsClampNote = data.cameraFpsClampNote || null;
                     this.config.recordingQualityOptions = data.recordingQualityOptions || {};
@@ -234,6 +238,8 @@ BYD.recording = {
                 this.config.recordingQuality = data.recordingQuality || 'STANDARD';
                 this.config.recordingCodec = data.recordingCodec || 'H264';
                 this.config.cameraFps = data.cameraFps || 15;
+                this.config.resolutionScale = data.resolutionScale || 100;
+                this.config.recordingEngine = data.recordingEngine || 'GPU';
                 this.config.cameraFpsActual = data.cameraFpsActual || null;
                 this.config.cameraFpsClampNote = data.cameraFpsClampNote || null;
                 this.config.recordingQualityOptions = data.recordingQualityOptions || {};
@@ -890,6 +896,10 @@ BYD.recording = {
             btn.classList.toggle('active', btn.dataset.value === this.config.recordingCodec));
         document.querySelectorAll('#fpsBtns .btn-toggle').forEach(btn =>
             btn.classList.toggle('active', btn.dataset.value === String(this.config.cameraFps)));
+        document.querySelectorAll('#resolutionBtns .btn-toggle').forEach(btn =>
+            btn.classList.toggle('active', btn.dataset.value === String(this.config.resolutionScale)));
+        document.querySelectorAll('#recordingEngineBtns .btn-toggle').forEach(btn =>
+            btn.classList.toggle('active', btn.dataset.value === this.config.recordingEngine));
 
         // Tier metadata (Mbps, GB/hr, qualityEquivalent) comes from the
         // recordingQualityOptions block in /api/quality. UI re-renders the
@@ -1024,6 +1034,20 @@ BYD.recording = {
         this.markChanged();
     },
 
+    setResolutionScale(scale) {
+        this.config.resolutionScale = parseInt(scale, 10);
+        document.querySelectorAll('#resolutionBtns .btn-toggle').forEach(btn =>
+            btn.classList.toggle('active', btn.dataset.value === String(scale)));
+        this.markChanged();
+    },
+
+    setRecordingEngine(engine) {
+        this.config.recordingEngine = String(engine).toUpperCase();
+        document.querySelectorAll('#recordingEngineBtns .btn-toggle').forEach(btn =>
+            btn.classList.toggle('active', btn.dataset.value === this.config.recordingEngine));
+        this.markChanged();
+    },
+
     /** Pick the matching tier entry from the server-supplied options table.
      *  All math (bitrate, MB/2min, qualityEquivalent for the active codec+fps)
      *  is precomputed there; we just look it up. Returns null if the tier
@@ -1153,7 +1177,9 @@ BYD.recording = {
                     body: JSON.stringify({
                         recordingQuality: this.config.recordingQuality,
                         recordingCodec: this.config.recordingCodec,
-                        cameraFps: this.config.cameraFps
+                        cameraFps: this.config.cameraFps,
+                        resolutionScale: this.config.resolutionScale,
+                        recordingEngine: this.config.recordingEngine
                     })
                 });
                 if (!qResp.ok) throw new Error('quality ' + qResp.status);

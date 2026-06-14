@@ -442,6 +442,22 @@ public class GpuMosaicRecorder {
     }
 
     /**
+     * CPU recording engine: attach the encoder for recording CONTROL only, with no GL setup.
+     *
+     * <p>In CPU mode the frames are produced by {@code CpuPanoRecorder} feeding the byte-buffer
+     * encoder directly; this recorder instance exists only so the pipeline's existing
+     * {@code recorder.startRecording()/stopRecording()/isRecording()} call sites keep working
+     * (they delegate to {@link #encoder}). Because {@code eglCore}/{@code encoderSurface} stay
+     * null, {@link #drawFrame} early-returns (its {@code encoderSurface == null} guard) and does
+     * ZERO GPU work even if the render loop still calls it. Do NOT call {@link #init} in CPU mode.
+     */
+    public void attachEncoderForControl(HardwareEventRecorderGpu encoder) {
+        this.encoder = encoder;
+        // eglCore / encoderSurface intentionally left null → drawFrame() is a no-op.
+        logger.info("Recorder attached for CONTROL only (CPU engine, no GL surface)");
+    }
+
+    /**
      * Initializes the GPU mosaic recorder.
      *
      * @param eglCore EGL context manager

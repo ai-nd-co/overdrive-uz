@@ -700,6 +700,8 @@ public class QualitySettingsApiHandler {
             }
         } catch (Exception e) { /* use default */ }
         response.put("cameraFps", currentFps);
+        response.put("resolutionScale", com.overdrive.app.config.UnifiedConfigManager.getResolutionScale());
+        response.put("recordingEngine", com.overdrive.app.config.UnifiedConfigManager.getRecordingEngine());
 
         // Surface measured FPS so the UI can show actualFps when HAL clamps
         // below requested (e.g., user picks 30, HAL emits ~26 panoramic on
@@ -926,6 +928,41 @@ public class QualitySettingsApiHandler {
                 }
             }
 
+            // Recording resolution scale (% of native: 100/75/50). A true
+            // dimension change triggers a full encoder + recorder reinit via the
+            // batched pipeline call below; it is the primary lever to cut Adreno
+            // GPU load. Shared by recording + surveillance.
+            Integer pendingResolutionScale = null;
+            if (settings.has("resolutionScale")) {
+                int s = settings.getInt("resolutionScale");
+                if (s == 50 || s == 75 || s == 100) {
+                    pendingResolutionScale = s;
+                    CameraDaemon.log("Recording resolution scale set to: " + s + "%");
+                } else {
+                    CameraDaemon.log("Rejecting resolutionScale=" + s + " — must be 100/75/50");
+                    rejected.put(new JSONObject()
+                        .put("field", "resolutionScale").put("value", s)
+                        .put("reason", "must be 100, 75, or 50"));
+                }
+            }
+
+            // Recording engine: GPU (Adreno mosaic) or CPU (off-GPU NV21 retile).
+            // Switching engines swaps the capture + recorder, so it forces a full
+            // encoder/recorder reinit via the batched pipeline call below.
+            String pendingRecordingEngine = null;
+            if (settings.has("recordingEngine")) {
+                String eng = settings.getString("recordingEngine").toUpperCase();
+                if ("GPU".equals(eng) || "CPU".equals(eng)) {
+                    pendingRecordingEngine = eng;
+                    CameraDaemon.log("Recording engine set to: " + eng);
+                } else {
+                    CameraDaemon.log("Rejecting recordingEngine=" + eng + " — must be GPU or CPU");
+                    rejected.put(new JSONObject()
+                        .put("field", "recordingEngine").put("value", eng)
+                        .put("reason", "must be GPU or CPU"));
+                }
+            }
+
             // Mirror recording quality / codec / fps into the OEM Dashcam
             // section. Without this, the new oem.recordingQuality slot is
             // never written by the existing recording.html UI and OEM falls
@@ -1053,20 +1090,32 @@ public class QualitySettingsApiHandler {
                         ? com.overdrive.app.surveillance.GpuPipelineConfig.VideoCodec.H265
                         : com.overdrive.app.surveillance.GpuPipelineConfig.VideoCodec.H264;
                 }
-                if (qualityEnum != null || codecEnum != null || pendingFps != null) {
-                    pipeline.applyBatchedChange(qualityEnum, codecEnum, pendingFps);
+                if (qualityEnum != null || codecEnum != null || pendingFps != null
+                        || pendingResolutionScale != null || pendingRecordingEngine != null) {
+                    pipeline.applyBatchedChange(qualityEnum, codecEnum, pendingFps,
+                            pendingResolutionScale, pendingRecordingEngine);
                 }
-            } else if (pendingFps != null) {
-                // Pipeline not yet created — persist FPS so init() picks it up.
-                try {
-                    org.json.JSONObject camCfg = com.overdrive.app.config.UnifiedConfigManager
-                        .loadConfig().optJSONObject("camera");
-                    if (camCfg == null) camCfg = new org.json.JSONObject();
-                    camCfg.put("targetFps", pendingFps);
-                    com.overdrive.app.config.UnifiedConfigManager.updateSection("camera", camCfg);
-                    CameraDaemon.log("Camera FPS saved (pipeline not ready): " + pendingFps);
-                } catch (Exception e) {
-                    CameraDaemon.log("Failed to save camera FPS: " + e.getMessage());
+            } else {
+                // Pipeline not yet created — persist so init() picks them up.
+                if (pendingFps != null) {
+                    try {
+                        org.json.JSONObject camCfg = com.overdrive.app.config.UnifiedConfigManager
+                            .loadConfig().optJSONObject("camera");
+                        if (camCfg == null) camCfg = new org.json.JSONObject();
+                        camCfg.put("targetFps", pendingFps);
+                        com.overdrive.app.config.UnifiedConfigManager.updateSection("camera", camCfg);
+                        CameraDaemon.log("Camera FPS saved (pipeline not ready): " + pendingFps);
+                    } catch (Exception e) {
+                        CameraDaemon.log("Failed to save camera FPS: " + e.getMessage());
+                    }
+                }
+                if (pendingResolutionScale != null) {
+                    com.overdrive.app.config.UnifiedConfigManager.setResolutionScale(pendingResolutionScale);
+                    CameraDaemon.log("Resolution scale saved (pipeline not ready): " + pendingResolutionScale);
+                }
+                if (pendingRecordingEngine != null) {
+                    com.overdrive.app.config.UnifiedConfigManager.setRecordingEngine(pendingRecordingEngine);
+                    CameraDaemon.log("Recording engine saved (pipeline not ready): " + pendingRecordingEngine);
                 }
             }
             
