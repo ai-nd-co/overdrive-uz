@@ -1,0 +1,341 @@
+# OverDrive Runtime / Reinstall Troubleshooting
+
+_Live notes from the June 15-16, 2026 recovery session on the BYD Seal U DMi.
+This is the practical runbook for "the app was uninstalled / reinstalled / rebooted,
+Tailscale is weird, daemons are weird, what is actually true right now?"_
+
+---
+
+## 1. Proven runtime facts
+
+- **Tailscale on the car is independent of the APK.**
+  It runs as a shell-owned process from `/data/local/tmp/.tailscale`, so it can
+  survive an APK uninstall. A reboot kills it unless something starts it again.
+
+- **OverDrive daemons can survive an APK uninstall too.**
+  `sentry_daemon`, `acc_sentry_daemon`, and watchdog shells in
+  `/data/local/tmp/start_*.sh` can keep running after the APK is removed.
+
+- **APK reinstall changes the app's `/data/app/com.overdrive.app-...` path.**
+  Any watchdog script that hardcodes the old install path will crash-loop after
+  reinstall with:
+
+  - `ClassNotFoundException: com.overdrive.app.daemon.CameraDaemon`
+  - exit code `134`
+
+- **Uninstall / reinstall resets the app-local Wireless ADB keypair.**
+  OverDrive stores its own keypair in app storage, so a reinstall forces the
+  one-time authorization prompt again. If the prompt is not permanently allowed,
+  self-activation loops.
+
+- **Do not trust a cached Tailscale IP blindly after a reboot/relogin.**
+  Use the node name (`overdrive`) and query the local Tailscale client for the
+  current state first.
+
+---
+
+## 2. Tailscale discovery commands
+
+### Windows host
+
+If `tailscale.exe` is not on `PATH`, use the explicit install path:
+
+```powershell
+& 'C:\Program Files\Tailscale\tailscale.exe' status
+& 'C:\Program Files\Tailscale\tailscale.exe' status --json
+& 'C:\Program Files\Tailscale\tailscale.exe' ping overdrive
+```
+
+What to trust:
+
+- `HostName`: `overdrive`
+- `DNSName`: `overdrive.tail028802.ts.net.`
+- `TailscaleIPs`: current tailnet IPs
+- `Online`: whether the node is actually up
+
+During the live session, this was the authoritative source for whether the car
+was reachable. It was more reliable than assuming the last-seen IP.
+
+### Basic network reachability
+
+```powershell
+ping 100.65.51.10 -n 2
+adb connect 100.65.51.10:5555
+adb devices -l
+```
+
+Notes:
+
+- `ping` success only proves the tailnet path.
+- `adb connect` can still fail if Wireless ADB is off or stuck, even when
+  Tailscale is healthy.
+
+---
+
+## 3. Safe live inspection commands
+
+### HTTP API from the host
+
+```powershell
+Invoke-RestMethod -Uri 'http://100.65.51.10:8080/status' | ConvertTo-Json -Depth 6
+Invoke-RestMethod -Uri 'http://100.65.51.10:8080/api/recording/mode' | ConvertTo-Json
+Invoke-RestMethod -Uri 'http://100.65.51.10:8080/api/settings/quality' | ConvertTo-Json -Depth 6
+Invoke-RestMethod -Uri 'http://100.65.51.10:8080/api/settings/unified' | ConvertTo-Json -Depth 8
+Invoke-RestMethod -Uri 'http://100.65.51.10:8080/api/oem-dashcam/config' | ConvertTo-Json -Depth 6
+Invoke-RestMethod -Uri 'http://100.65.51.10:8080/api/performance' | ConvertTo-Json -Depth 4
+Invoke-RestMethod -Uri 'http://100.65.51.10:8080/api/performance/status' | ConvertTo-Json
+Invoke-RestMethod -Uri 'http://100.65.51.10:8080/api/stream/status' | ConvertTo-Json
+Invoke-RestMethod -Uri 'http://100.65.51.10:8080/api/surveillance/status' | ConvertTo-Json -Depth 6
+```
+
+### Shell inspection when Wireless ADB is available
+
+```powershell
+adb -s 100.65.51.10:5555 shell ps -A -o PID,PPID,NAME,ARGS | grep -E 'cam_daemon|sentry_daemon|acc_sentry_daemon|tailscaled|surfaceflinger|mm-qcamera'
+adb -s 100.65.51.10:5555 shell top -n 1 | grep -E 'cam_daemon|sentry_daemon|acc_sentry_daemon|tailscaled|surfaceflinger|mm-qcamera'
+adb -s 100.65.51.10:5555 shell sed -n '1,220p' /data/local/tmp/start_cam_daemon.sh
+adb -s 100.65.51.10:5555 shell sed -n '1,220p' /data/local/tmp/start_acc_sentry.sh
+adb -s 100.65.51.10:5555 shell dumpsys package com.overdrive.app | grep -E 'versionCode=|versionName=|codePath=|legacyNativeLibraryDir='
+```
+
+---
+
+## 4. Safe cleanup that preserves Tailscale
+
+When the APK is gone but old OverDrive daemons are still running, clean up only
+the OverDrive pieces. Do **not** touch `tailscaled`.
+
+This was the safe cleanup command used during the live session:
+
+```powershell
+adb -s 100.65.51.10:5555 shell sh -c '
+MY_PID=$$;
+for pat in "start_cam_daemon.sh" "com.overdrive.app.daemon.SentryDaemon" "sentry_daemon" "start_acc_sentry.sh" "acc_sentry_daemon"; do
+  ps -A -o PID,ARGS | grep -F "$pat" | grep -v grep | awk "{print \$1}" | while read pid; do
+    if [ -n "$pid" ] && [ "$pid" != "$MY_PID" ]; then kill -9 "$pid" 2>/dev/null; fi;
+  done;
+done;
+rm -f /data/local/tmp/cam_watchdog.pid /data/local/tmp/acc_sentry_daemon.lock /data/local/tmp/sentry_daemon.pid 2>/dev/null;
+echo overdrive-orphans-stopped'
+```
+
+After that, only these core processes were left:
+
+- `tailscaled`
+- `surfaceflinger`
+- `mm-qcamera-daemon`
+
+That was the clean baseline before reinstall.
+
+---
+
+## 5. Reinstall-specific failure pattern
+
+### Symptom
+
+After reinstall, the app package exists and the UI launches, but:
+
+- `CameraDaemon` crash-loops
+- `/status` may be unreachable or partially alive
+- the watchdog log shows repeated exit `134`
+
+### Root cause
+
+`/data/local/tmp/start_cam_daemon.sh` and
+`/data/local/tmp/start_acc_sentry.sh` were generated with a hardcoded old APK
+path such as:
+
+```sh
+/data/app/com.overdrive.app-5u1tqkpvo5DSIjFTZej2wg==/base.apk
+```
+
+After reinstall, Android used a different install dir, for example:
+
+```text
+/data/app/com.overdrive.app-AWqCAKxb8OPCFR823WwuuA==/base.apk
+```
+
+So the old watchdogs kept launching against a dead path and aborted immediately.
+
+### Fix in repo
+
+Commit:
+
+- `ae312b7` `fix(daemon): resolve current apk path in watchdog scripts`
+
+The watchdog scripts now resolve the APK path dynamically with:
+
+```sh
+pm path com.overdrive.app
+```
+
+and derive the current native lib dir from that at launch time.
+
+This fix needs to be deployed to the car in a fresh build to fully remove the
+reinstall-path fragility.
+
+---
+
+## 6. Wireless ADB self-activation behavior
+
+### Symptom
+
+The app is alive, but no daemons attach, and Android keeps surfacing
+`UsbDebuggingActivity`.
+
+From logcat:
+
+- repeated `Received public key: ...`
+- `alwaysAllow = false`
+- `lastConnectionTime = 0`
+
+### Meaning
+
+The app's own stored ADB keypair was recreated after reinstall, and Android is
+still treating it as untrusted. The app keeps trying to self-activate over
+loopback Wireless ADB, but it does not yet have a persistent authorization.
+
+### Expected operator action
+
+On the car:
+
+1. open the prompt
+2. tick **Always allow**
+3. tap **Allow**
+
+If you only tap `Allow` without `Always allow`, the loop may return later.
+
+---
+
+## 7. Live recording findings from June 16, 2026
+
+### Stable, working path
+
+With:
+
+- `recordingEngine = GPU`
+- `mode = CONTINUOUS`
+- `acc = true`
+- `gear = P`
+
+the car was successfully put into:
+
+- `isRecording = true`
+- `pipelineRunning = true`
+- `modeActive = true`
+- `wedged = false`
+
+So **parked recording with ACC on in `CONTINUOUS` does work** on the live car.
+
+### CPU engine failure reproduced live
+
+Switching to:
+
+- `recordingEngine = CPU`
+- `mode = CONTINUOUS`
+- `acc = true`
+- `gear = P`
+
+consistently produced:
+
+- `configuredMode = CONTINUOUS`
+- `pipelineRunning = true`
+- `modeActive = true`
+- `isRecording = false`
+- `wedged = false`
+- `cameraFpsActual ≈ 2.2`
+
+Performance in that bad state was much worse:
+
+- app CPU about `255–294%`
+- app total memory about `248–262 MB`
+- GPU stayed low (`320 MHz`) because the heavy path was off-GPU
+
+This means:
+
+- the installed build still has a **CPU-engine-specific runtime failure**
+- it is **not** just the old cold-start ordering bug
+
+### GPU/CPU comparison from live performance API
+
+Working `GPU` recording state:
+
+- app CPU about `53–84%`
+- app memory about `141–155 MB`
+- GPU about `465 MHz`
+
+Broken `CPU` state:
+
+- app CPU about `255–294%`
+- app memory about `248–262 MB`
+- `cameraFpsActual ≈ 2.2`
+
+---
+
+## 8. Runtime mode/state quirks seen live
+
+Two non-ideal behaviors were observed:
+
+### 1. Mode change can be asynchronous
+
+Immediately after `POST /api/recording/mode`, a `GET /api/recording/mode` could
+briefly report the old value before converging.
+
+So mode changes should be verified after a short delay, not assumed instantly.
+
+### 2. State machine can recover on same-mode reselect
+
+When the system was in an inactive/wedged state, posting the **same mode** again
+was able to trigger recovery. Example:
+
+```powershell
+Invoke-RestMethod -Method Post `
+  -Uri 'http://100.65.51.10:8080/api/recording/mode' `
+  -ContentType 'application/json' `
+  -Body '{"mode":"CONTINUOUS"}'
+```
+
+This is consistent with the `RecordingModeManager.setMode()` "user recovery
+reselect" path in code.
+
+### 3. CPU failures can confuse the runtime state
+
+During bad CPU transitions, the live status could temporarily show logically
+inconsistent combinations such as:
+
+- `configuredMode = NONE`
+- `pipelineRunning = true`
+- `modeActive = true`
+- `wedged = true`
+
+That indicates the runtime mode/state synchronization is not fully robust in the
+bad CPU path.
+
+---
+
+## 9. Recommended live operating mode until CPU fix lands
+
+If the immediate goal is reliable use on the car:
+
+- use `recordingEngine = GPU`
+- use `mode = CONTINUOUS` if you want recording while parked with ACC still on
+- after changing engine or mode, verify with `/status`
+- if it does not start, try a same-mode reselect once before escalating
+
+Do **not** trust the current `CPU` mode on the live car until the remaining
+runtime bug is fixed and revalidated.
+
+---
+
+## 10. Next repo-side targets
+
+After this live session, the next fixes to pursue are:
+
+1. **CPU runtime reinit / engine-switch bug**
+   - GPU → CPU transition still fails live even though the old cold-start fix is
+     already in the repo.
+2. **Mode/state synchronization hardening**
+   - especially around `NONE`, `CONTINUOUS`, and recovery reselect.
+3. **Deploy the dynamic watchdog-path fix**
+   - `ae312b7` must be in the next installed build.
+

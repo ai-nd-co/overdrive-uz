@@ -15,6 +15,10 @@ _Plain-language map of when Overdrive records, what it records, and how recordin
 - **Surveillance-time OEM DVR clips** (`dvr_*`) are now re-bucketed into
   Sentry when a same-timestamp `event_*` clip exists, instead of always being
   shown under Normal.
+- A newer live runtime note now exists at
+  `docs/RUNTIME_REINSTALL_TROUBLESHOOTING.md`. That document covers the June
+  16, 2026 reinstall session, including the watchdog-path issue, the
+  re-authorization prompt, and the still-broken live CPU runtime path.
 
 ## 1. The modes (what decides if it records)
 
@@ -108,3 +112,16 @@ From `GpuSurveillancePipeline.startRecording` (~`:2361`) and `RecordingModeManag
 2. **Run a build that includes the CPU cold-start fix** (§5) so the 360 records on boot without a manual toggle.
 3. **Set OEM Dashcam mode = smart/continuous** to record the 5th (windshield) camera as `dvr_*.mp4`.
 4. **Keep the indexer correlation fix** (§4) so surveillance-time forward DVR clips stay under Sentry instead of being hidden in Normal.
+
+## 8. Live caveat (June 16, 2026)
+
+On the live installed build tested after reinstall:
+
+- `GPU + CONTINUOUS + ACC ON + gear=P` could be recovered into a healthy
+  recording state (`isRecording=true`) after a same-mode reselect.
+- `CPU + CONTINUOUS + ACC ON + gear=P` remained unhealthy: the pipeline stayed
+  up, but `isRecording=false`, `modeActive=true`, and measured camera FPS
+  collapsed to about `2.2`.
+
+So the repo's older CPU cold-start fix is **not** the full story anymore. The
+live car still has a separate CPU-engine runtime failure path.

@@ -21,6 +21,9 @@ still useful, but some deployment assumptions below are no longer current:
 - Follow-up recording fixes landed after this investigation: the **CPU
   recording cold-start bug** and **surveillance-time OEM DVR bucketing** are
   fixed in the current repo.
+- A newer runtime note now exists at
+  `docs/RUNTIME_REINSTALL_TROUBLESHOOTING.md` for the June 16, 2026 live
+  reinstall / watchdog-path / CPU-engine findings.
 
 ## 1. The problem
 

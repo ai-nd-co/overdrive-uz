@@ -22,8 +22,16 @@ This file is still the authoritative architecture write-up, but parts of the
   `cloudflared`, `zrok`, `sing-box`) across package replacement and uses a
   faster post-update recovery profile, so remote access is less likely to drop
   during installs.
+- The daemon watchdog scripts now also resolve the **current** APK path at
+  launch time instead of freezing one `/data/app/com.overdrive.app-...` path
+  forever. That fixes the reinstall-specific crash loop where old watchdogs
+  kept launching against a dead APK directory after Android assigned a new
+  install suffix.
 - Local builds currently require **JDK 17** (AGP 8.13). The verified local
   toolchain is Android Studio's bundled JBR.
+- A newer live runtime note now exists at
+  `docs/RUNTIME_REINSTALL_TROUBLESHOOTING.md`. Read that alongside this file
+  for the June 16, 2026 reinstall / Tailscale / live CPU-engine findings.
 
 ## 1. The problem it solves
 
@@ -114,6 +122,12 @@ A `codex-subagent` audit was requested. **Codex hung** in a runaway loop (~2 h o
    the CPU cold-start fix, the sentry DVR bucketing fix, and the update-path
    stability fix; each still needs confirmation on the target car build after
    deployment.
+5. **A distinct live CPU runtime bug still exists on the car.** On the
+   installed June 16, 2026 build, GPU recording could be recovered and run in
+   `CONTINUOUS` while parked in `P`, but switching to `CPU` consistently left
+   `pipelineRunning=true` and `modeActive=true` with `isRecording=false` and
+   `cameraFpsActual ≈ 2.2`. That is separate from the old cold-start ordering
+   bug and is still under investigation.
 
 ## 10. Configuration & backups
 

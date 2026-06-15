@@ -93,6 +93,19 @@ In-place installs with the **same package name and signer** preserve normal app
 data. The app's update flow also preserves existing tunnel daemons during
 package replacement, so remote access is less likely to drop across installs.
 
+Additional practical notes from live reinstall work are tracked in:
+
+- [docs/RUNTIME_REINSTALL_TROUBLESHOOTING.md](docs/RUNTIME_REINSTALL_TROUBLESHOOTING.md)
+
+That note covers:
+
+- discovering the **current** car node via Tailscale instead of trusting a
+  cached IP
+- safe daemon cleanup that preserves `tailscaled`
+- the post-reinstall Wireless ADB re-authorization prompt
+- the watchdog-script stale-APK-path failure
+- current live CPU vs GPU recording behavior
+
 ---
 
 ## Why OverDrive?
