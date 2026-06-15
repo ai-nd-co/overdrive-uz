@@ -25,6 +25,45 @@ still useful, but some deployment assumptions below are no longer current:
   `docs/RUNTIME_REINSTALL_TROUBLESHOOTING.md` for the June 16, 2026 live
   reinstall / watchdog-path / CPU-engine findings.
 
+## Status update (2026-06-16)
+
+One more GPU follow-up landed and was validated live on the car:
+
+- The dashboard now has a **System health** card that uses the existing
+  `/api/performance/connect` / `heartbeat` / `disconnect` lifecycle and shows
+  CPU, memory, and GPU live while the dashboard page is open.
+- `GET /api/performance` now includes `gpu.source`, so the UI can distinguish
+  between:
+  - `busy-counter`
+  - `driver-load`
+  - `frequency-ratio`
+- The native blind-spot lane no longer implies unconditional PASS 1C work.
+  When the lane is **armed but invisible**, `/api/bs/state` now reports:
+  - `enabled=true`
+  - `visible=false`
+  - `laneArmed=true`
+  - `renderingActive=false`
+
+### What this proved
+
+The blind-spot lane was successfully decoupled from always-on hidden rendering.
+That specific wasteful GPU path is now observable as **off** (`renderingActive=false`)
+when the overlay is hidden.
+
+### What it did NOT prove
+
+This did **not** solve all background GPU heat by itself.
+
+In the same hidden blind-spot test, the live car still showed:
+
+- `panoPipelineRunning=true`
+- GPU clock around `465 MHz`
+- `/api/performance.gpu = 71.5` with `source="frequency-ratio"`
+
+So the remaining issue is broader than PASS 1C alone: the pano pipeline / camera
+path can still stay active and keep the GPU governor elevated even after the
+hidden blind-spot renderer is gated off.
+
 ## 1. The problem
 
 While **driving**, the head-unit tablet lags: the keyboard appears with delay, the navigator stutters, and the reverse camera opens slowly. The recording pipeline runs the four surround (AVM) cameras continuously.

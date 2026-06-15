@@ -218,6 +218,104 @@ With:
 - `acc = true`
 - `gear = P`
 
+### Dashboard / GPU follow-up deployed live
+
+Commit:
+
+- `dc478c6` `feat(dashboard): add live system health and reduce blind-spot gpu load`
+
+Live deployment/result:
+
+- A release build was attempted first, but local signing env vars were not set,
+  so the release package could not be signed on this shell.
+- The currently installed app on the car was verified to be signed with the
+  **Android debug certificate**, so a `debug` APK was built and upgraded
+  in-place successfully with:
+
+```bash
+adb -s 100.65.51.10:5555 install -r app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
+```
+
+- Installed package after upgrade:
+  - `versionCode=2`
+  - `versionName=1.0.1`
+
+### Important runtime nuance after install
+
+The package upgrade succeeded, but the long-lived shell daemons did **not**
+automatically switch to the new code:
+
+- `byd_cam_daemon` was still the pre-upgrade process until restarted
+- the watchdog scripts in `/data/local/tmp/start_*.sh` were still stale on disk
+
+For live validation, the camera daemon was relaunched manually from the current
+APK path:
+
+```bash
+APK=/data/app/com.overdrive.app-X3g7eGlsWLRZM5CKsTGs5w==/base.apk
+LIB=/data/app/com.overdrive.app-X3g7eGlsWLRZM5CKsTGs5w==/lib/arm64
+OUT=/storage/emulated/0/Android/data/com.overdrive.app/files
+
+CLASSPATH=/system/framework/bmmcamera.jar:$APK \
+app_process -Djava.library.path=$LIB:/system/lib64:/vendor/lib64:/product/lib64:/odm/lib64 \
+  /system/bin --nice-name=byd_cam_daemon \
+  com.overdrive.app.daemon.CameraDaemon $OUT $LIB
+```
+
+That manual daemon is what served the validated API responses below.
+
+### Verified live after daemon relaunch
+
+The new dashboard asset was confirmed to be served by the car HTTP API:
+
+- `dash-health-card`
+- `dashboard.card_system_health`
+- `../shared/performance-lite.js?v=1`
+
+The new performance payload was confirmed live:
+
+```json
+"gpu":{"usage":49.2,"freqMhz":320,"tempC":48.3,"source":"frequency-ratio"}
+```
+
+The new blind-spot state payload was confirmed live:
+
+```json
+{
+  "enabled": true,
+  "running": true,
+  "visible": false,
+  "panoPipelineRunning": true,
+  "laneArmed": true,
+  "renderingActive": false
+}
+```
+
+### Meaning of the hidden-lane test
+
+This was the key result:
+
+- blind-spot lane **armed**
+- overlay **hidden**
+- `renderingActive=false`
+
+So the blind-spot PASS 1C draw really is being skipped while invisible.
+
+### Remaining GPU finding
+
+Even with the hidden blind-spot renderer gated off, the live car still showed:
+
+- `panoPipelineRunning=true`
+- GPU clock around `465 MHz`
+- performance API `gpu.usage=71.5` with `source="frequency-ratio"`
+
+So the remaining GPU question is now narrower:
+
+> The hidden blind-spot lane itself is no longer rendering, but the pano
+> pipeline / camera path still stays alive and keeps the GPU governor elevated.
+
+That is the next runtime bottleneck to investigate.
+
 the car was successfully put into:
 
 - `isRecording = true`
@@ -338,4 +436,3 @@ After this live session, the next fixes to pursue are:
    - especially around `NONE`, `CONTINUOUS`, and recovery reselect.
 3. **Deploy the dynamic watchdog-path fix**
    - `ae312b7` must be in the next installed build.
-
