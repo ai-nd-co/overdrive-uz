@@ -3679,6 +3679,11 @@ public class GpuSurveillancePipeline {
     // ── Dedicated blind-spot lane (views 7/8) ────────────────────────────────
 
     public boolean isBlindSpotEnabled() { return blindSpotEnabled; }
+    public boolean isBlindSpotVisible() { return blindSpotEnabled && bsLayerVisible; }
+    public boolean isBlindSpotLaneArmed() { return blindSpotEnabled && bsScaler != null; }
+    public boolean isBlindSpotRenderingActive() {
+        return blindSpotEnabled && camera != null && camera.isBsRenderingActive();
+    }
     public int getBlindSpotViewMode() { return bsViewMode; }
     /** Current on-screen BS layer rect [x,y,w,h] (panel px); -1s if unresolved. */
     public int[] getBsGeometry() { int[] r = bsGeomRect; return new int[]{r[0], r[1], r[2], r[3]}; }
@@ -4035,6 +4040,7 @@ public class GpuSurveillancePipeline {
         // Publish to the render loop's PASS 1C (no encoder on the native path —
         // PASS 1C skips drainEncoder when the encoder is null).
         camera.setBsStreamingComponents(bsScaler, null);
+        camera.setBsStreamRenderEnabled(bsLayerVisible);
 
         // Resolve on-screen geometry (config or default) and position the layer.
         // It stays HIDDEN until the turn-trigger / debug-preview shows it.
@@ -4243,6 +4249,7 @@ public class GpuSurveillancePipeline {
     /** Show/hide the BS layer (turn-trigger / debug-preview gate). */
     public void setBlindSpotVisible(boolean visible) {
         bsLayerVisible = visible;
+        if (camera != null) camera.setBsStreamRenderEnabled(visible);
         logger.info("BS: layer visibility -> " + visible + " trigger=" + bsTriggerSource
             + " view=" + bsViewMode);
         com.overdrive.app.surveillance.BsNativeLayer layer = bsLayer;
@@ -4398,6 +4405,7 @@ public class GpuSurveillancePipeline {
             bsSteeringAngleDeg = Double.NaN;
             bsReverseGeometryActive = false;
             stopBsTurnLoop();   // stop the daemon turn-trigger before teardown
+            if (camera != null) camera.setBsStreamRenderEnabled(false);
 
             // Detach from render loop FIRST so PASS 1C stops blitting the
             // about-to-be-released scaler.

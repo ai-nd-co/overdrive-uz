@@ -251,6 +251,10 @@ public class PanoramicCameraGpu {
     // stream's view mode, quality, or WS. Null until setBsStreamingComponents().
     private volatile com.overdrive.app.streaming.GpuStreamScaler bsStreamScaler;
     private volatile HardwareEventRecorderGpu bsStreamEncoder;
+    // Keep the lane armed without paying the full per-frame cost while the
+    // native blind-spot layer is hidden. If there's no encoder attached and
+    // this flag is false, PASS 1C skips the draw entirely.
+    private volatile boolean bsStreamRenderEnabled = false;
     private GpuDownscaler downscaler;
     /** Lazy-allocated full-resolution sampler for the camera-mapping dialog.
      *  Lives on the GL handler; allocates GL resources on first use. */
@@ -2743,7 +2747,8 @@ public class PanoramicCameraGpu {
             // can't NPE mid-frame.
             com.overdrive.app.streaming.GpuStreamScaler localBsScaler = bsStreamScaler;
             HardwareEventRecorderGpu localBsEncoder = bsStreamEncoder;
-            if (localBsScaler != null) {
+            boolean localBsRenderEnabled = bsStreamRenderEnabled;
+            if (localBsScaler != null && (localBsEncoder != null || localBsRenderEnabled)) {
                 if (USE_ESCO_SURFACE_TEXTURE_PATH && localBsScaler == bsStreamScaler) {
                     localBsScaler.setTextureMatrix(currentTexMatrix);
                 }
@@ -4122,11 +4127,13 @@ public class PanoramicCameraGpu {
         if (h == null || h.getLooper().getThread() == Thread.currentThread()) {
             this.bsStreamScaler = scaler;
             this.bsStreamEncoder = encoder;
+            this.bsStreamRenderEnabled = (encoder != null);
             return;
         }
         h.post(() -> {
             this.bsStreamScaler = scaler;
             this.bsStreamEncoder = encoder;
+            this.bsStreamRenderEnabled = (encoder != null);
         });
     }
 
@@ -4136,10 +4143,21 @@ public class PanoramicCameraGpu {
     public void clearBsStreamingComponents() {
         this.bsStreamScaler = null;
         this.bsStreamEncoder = null;
+        this.bsStreamRenderEnabled = false;
     }
 
     /** @return the live blind-spot scaler, or null if the BS lane isn't active. */
     public com.overdrive.app.streaming.GpuStreamScaler getBsStreamScaler() { return bsStreamScaler; }
+
+    /** Gate PASS 1C while the native blind-spot layer is hidden. */
+    public void setBsStreamRenderEnabled(boolean enabled) {
+        this.bsStreamRenderEnabled = enabled;
+    }
+
+    /** True when blind-spot work is still active in PASS 1C. */
+    public boolean isBsRenderingActive() {
+        return bsStreamScaler != null && (bsStreamEncoder != null || bsStreamRenderEnabled);
+    }
 
     /**
      * Enables/disables the optional direct windshield camera used by the

@@ -272,10 +272,14 @@ public class StreamingApiHandler {
         GpuSurveillancePipeline pipeline = CameraDaemon.getGpuPipeline();
         JSONObject response = new JSONObject();
         response.put("success", true);
-        response.put("enabled", pipeline != null && pipeline.isBlindSpotEnabled());
-        response.put("running", pipeline != null && pipeline.isRunning());
-        response.put("visible", pipeline != null && pipeline.isBlindSpotEnabled()
-            && !"none".equals(pipeline.getBlindSpotTriggerSource()));
+        boolean enabled = pipeline != null && pipeline.isBlindSpotEnabled();
+        boolean panoPipelineRunning = pipeline != null && pipeline.isRunning();
+        response.put("enabled", enabled);
+        response.put("running", panoPipelineRunning);
+        response.put("visible", pipeline != null && pipeline.isBlindSpotVisible());
+        response.put("panoPipelineRunning", panoPipelineRunning);
+        response.put("laneArmed", pipeline != null && pipeline.isBlindSpotLaneArmed());
+        response.put("renderingActive", pipeline != null && pipeline.isBlindSpotRenderingActive());
         response.put("currentView", pipeline != null ? pipeline.getBlindSpotViewMode() : 7);
         response.put("manualOverride", pipeline != null && pipeline.isBlindSpotManualOverride());
         response.put("triggerSource", pipeline != null ? pipeline.getBlindSpotTriggerSource() : "none");

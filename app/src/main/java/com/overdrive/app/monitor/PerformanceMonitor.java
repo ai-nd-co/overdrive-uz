@@ -413,6 +413,8 @@ public class PerformanceMonitor {
     
     private void collectGpuMetrics(PerformanceSnapshot snapshot) {
         try {
+            snapshot.gpuUsageSource = "unavailable";
+            boolean haveUsage = false;
             // Auto-detect GPU via /sys/class/devfreq/.
             // Modern kernels expose GPU as a generic 'devfreq' device — works
             // on MediaTek, Snapdragon, Exynos.
@@ -435,12 +437,16 @@ public class PerformanceMonitor {
                             long load = readLongFromFile(new java.io.File(device, "load"));
                             if (load >= 0 && load <= 100) {
                                 snapshot.gpuUsagePercent = load;
+                                snapshot.gpuUsageSource = "driver-load";
+                                haveUsage = true;
                                 break;
                             }
 
                             long busyPercent = readLongFromFile(new java.io.File(device, "gpu_busy_percentage"));
                             if (busyPercent >= 0 && busyPercent <= 100) {
                                 snapshot.gpuUsagePercent = busyPercent;
+                                snapshot.gpuUsageSource = "driver-load";
+                                haveUsage = true;
                                 break;
                             }
 
@@ -468,7 +474,7 @@ public class PerformanceMonitor {
             // failed the monotonicity check and bled through to the freq-ratio
             // fallback, which inflates at idle (governor parks at ~257/650 MHz
             // → ~40% baseline) and pegs near 100% on any burst.
-            if (snapshot.gpuUsagePercent == 0) {
+            if (!haveUsage) {
                 java.io.File gpuBusyFile = resolveGpuBusyFile();
                 if (gpuBusyFile != null) {
                     try (BufferedReader br = new BufferedReader(new FileReader(gpuBusyFile))) {
@@ -502,6 +508,8 @@ public class PerformanceMonitor {
                                     if (usage >= 0) {
                                         if (usage > 100) usage = 100;
                                         snapshot.gpuUsagePercent = usage;
+                                        snapshot.gpuUsageSource = "busy-counter";
+                                        haveUsage = true;
                                     }
                                     lastGpuBusy = busy;
                                     lastGpuTotal = total;
@@ -515,10 +523,11 @@ public class PerformanceMonitor {
             // If still no usage, estimate from frequency ratio. This is what
             // the original code did and what the user is used to seeing —
             // governor's clock ratio, not real busy time, but always populated.
-            if (snapshot.gpuUsagePercent == 0 && snapshot.gpuFreqMhz > 0) {
+            if (!haveUsage && snapshot.gpuFreqMhz > 0) {
                 double maxFreq = readGpuMaxFrequency();
                 if (maxFreq > 0) {
                     snapshot.gpuUsagePercent = Math.min(100, (snapshot.gpuFreqMhz / maxFreq) * 100);
+                    snapshot.gpuUsageSource = "frequency-ratio";
                 }
             }
 
@@ -961,6 +970,7 @@ public class PerformanceMonitor {
         public double gpuUsagePercent;
         public double gpuFreqMhz;
         public double gpuTempCelsius;
+        public String gpuUsageSource = "unavailable";
         
         // App
         public int threadCount;
@@ -1000,6 +1010,7 @@ public class PerformanceMonitor {
                 gpu.put("usage", round(gpuUsagePercent));
                 gpu.put("freqMhz", round(gpuFreqMhz));
                 gpu.put("tempC", round(gpuTempCelsius));
+                gpu.put("source", gpuUsageSource != null ? gpuUsageSource : "unavailable");
                 json.put("gpu", gpu);
                 
                 // App

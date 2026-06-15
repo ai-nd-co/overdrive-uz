@@ -160,6 +160,63 @@
                             <div class="dash-metric"><span data-i18n="dashboard.metric_lock">Lock</span><strong id="dashLock">--</strong></div>
                         </div>
                     </article>
+
+                    <article class="dash-card dash-health-card" data-card-id="system-health">
+                        <div class="dash-card-head">
+                            <div>
+                                <span class="dash-card-kicker" data-i18n="dashboard.kicker_system">System</span>
+                                <h2 data-i18n="dashboard.card_system_health">System health</h2>
+                            </div>
+                            <button class="dash-card-grip" type="button" aria-label="Drag to reorder" tabindex="-1">
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="9" cy="6" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="9" cy="18" r="1"/><circle cx="15" cy="6" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="15" cy="18" r="1"/></svg>
+                            </button>
+                        </div>
+                        <div class="dash-health-grid">
+                            <div class="dash-health-tile dash-health-cpu">
+                                <span class="dash-health-label" data-i18n="dashboard.metric_cpu">CPU</span>
+                                <div class="dash-health-value-row">
+                                    <strong id="dashCpuValue">--</strong>
+                                    <span class="dash-health-unit">%</span>
+                                </div>
+                                <div class="dash-health-meta">
+                                    <span data-i18n="dashboard.metric_app">App</span>
+                                    <strong id="dashCpuAppValue">--</strong>
+                                    <span class="dash-health-meta-unit">%</span>
+                                </div>
+                            </div>
+                            <div class="dash-health-tile dash-health-memory">
+                                <span class="dash-health-label" data-i18n="dashboard.metric_memory">Memory</span>
+                                <div class="dash-health-value-row">
+                                    <strong id="dashMemValue">--</strong>
+                                    <span class="dash-health-unit">%</span>
+                                </div>
+                                <div class="dash-health-meta">
+                                    <span data-i18n="dashboard.metric_app">App</span>
+                                    <strong id="dashMemAppValue">--</strong>
+                                    <span class="dash-health-meta-unit">MB</span>
+                                </div>
+                            </div>
+                            <div class="dash-health-tile dash-health-gpu">
+                                <div class="dash-health-label-row">
+                                    <span class="dash-health-label" data-i18n="dashboard.metric_gpu">GPU</span>
+                                    <span class="dash-health-source-badge" id="dashGpuSourceBadge" hidden>--</span>
+                                </div>
+                                <div class="dash-health-value-row">
+                                    <strong id="dashGpuValue">--</strong>
+                                    <span class="dash-health-unit">%</span>
+                                </div>
+                                <div class="dash-health-meta">
+                                    <span data-i18n="dashboard.metric_clock">Clock</span>
+                                    <strong id="dashGpuFreqValue">--</strong>
+                                    <span class="dash-health-meta-unit">MHz</span>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="dash-health-foot">
+                            <span class="dash-health-foot-label" data-i18n="dashboard.system_health_hint_label">GPU note</span>
+                            <p id="dashGpuHint" data-i18n="dashboard.gpu_source_unknown_hint">Waiting for live performance data.</p>
+                        </div>
+                    </article>
                 </section>
             </div>
         </main>
@@ -366,7 +423,8 @@
             padding: 18px;
         }
 
-        .dash-info-card { grid-column: 1 / -1; }
+        .dash-info-card,
+        .dash-health-card { grid-column: 1 / -1; }
         /* ── Drag-reorder handle ─────────────────────────────────────
            Six-dot grip sitting in the card head (or top-right corner
            for cards without a head). Wide hit target for thumb drag;
@@ -598,12 +656,170 @@
             line-height: 1.1;
         }
 
+        .dash-health-grid {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 12px;
+        }
+
+        .dash-health-tile {
+            position: relative;
+            min-height: 112px;
+            padding: 16px;
+            border-radius: 8px;
+            border: 1px solid var(--border-subtle);
+            background:
+                linear-gradient(180deg, rgba(255, 255, 255, 0.02), rgba(255, 255, 255, 0)),
+                var(--bg-elevated);
+            overflow: hidden;
+        }
+
+        .dash-health-tile::after {
+            content: "";
+            position: absolute;
+            left: 0;
+            right: 0;
+            top: 0;
+            height: 2px;
+            background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.18), transparent);
+            opacity: 0.4;
+        }
+
+        .dash-health-cpu::after { background: linear-gradient(90deg, rgba(0, 212, 170, 0.1), rgba(0, 212, 170, 0.8), rgba(0, 212, 170, 0.1)); }
+        .dash-health-memory::after { background: linear-gradient(90deg, rgba(14, 165, 233, 0.1), rgba(14, 165, 233, 0.8), rgba(14, 165, 233, 0.1)); }
+        .dash-health-gpu::after { background: linear-gradient(90deg, rgba(168, 85, 247, 0.1), rgba(168, 85, 247, 0.8), rgba(168, 85, 247, 0.1)); }
+
+        .dash-health-label-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            margin-bottom: 10px;
+        }
+
+        .dash-health-label {
+            display: block;
+            color: var(--text-muted);
+            font-size: 12px;
+            font-weight: 700;
+            letter-spacing: 0.06em;
+            text-transform: uppercase;
+            margin-bottom: 10px;
+        }
+
+        .dash-health-value-row {
+            display: flex;
+            align-items: flex-end;
+            gap: 6px;
+            margin-bottom: 10px;
+        }
+
+        .dash-health-value-row strong {
+            color: var(--text-primary);
+            font-size: 30px;
+            line-height: 1;
+            letter-spacing: -0.03em;
+        }
+
+        .dash-health-unit {
+            color: var(--text-muted);
+            font-size: 15px;
+            font-weight: 700;
+            line-height: 1.2;
+            margin-bottom: 2px;
+        }
+
+        .dash-health-meta {
+            display: flex;
+            align-items: baseline;
+            gap: 6px;
+            color: var(--text-secondary);
+            font-size: 13px;
+        }
+
+        .dash-health-meta strong {
+            color: var(--text-primary);
+            font-size: 16px;
+            line-height: 1.2;
+        }
+
+        .dash-health-meta-unit {
+            color: var(--text-muted);
+            font-size: 12px;
+            font-weight: 700;
+            letter-spacing: 0.04em;
+            text-transform: uppercase;
+        }
+
+        .dash-health-source-badge {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            min-height: 24px;
+            padding: 0 10px;
+            border-radius: 999px;
+            border: 1px solid rgba(168, 85, 247, 0.35);
+            background: rgba(168, 85, 247, 0.10);
+            color: #d8b4fe;
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 0.04em;
+            text-transform: uppercase;
+            white-space: nowrap;
+        }
+
+        .dash-health-source-badge.estimated {
+            border-color: rgba(245, 158, 11, 0.35);
+            background: rgba(245, 158, 11, 0.12);
+            color: #fcd34d;
+        }
+
+        .dash-health-source-badge.measured {
+            border-color: rgba(34, 197, 94, 0.35);
+            background: rgba(34, 197, 94, 0.12);
+            color: #86efac;
+        }
+
+        .dash-health-source-badge.driver {
+            border-color: rgba(14, 165, 233, 0.35);
+            background: rgba(14, 165, 233, 0.12);
+            color: #7dd3fc;
+        }
+
+        .dash-health-foot {
+            margin-top: 14px;
+            padding: 14px 16px;
+            border-radius: 8px;
+            border: 1px solid var(--border-subtle);
+            background: rgba(255, 255, 255, 0.02);
+        }
+
+        .dash-health-foot-label {
+            display: block;
+            color: var(--text-muted);
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            margin-bottom: 4px;
+        }
+
+        .dash-health-foot p {
+            margin: 0;
+            color: var(--text-secondary);
+            font-size: 13px;
+            line-height: 1.5;
+        }
+
         @media (max-width: 980px) {
             .dash-grid,
-            .dash-metric-grid {
+            .dash-metric-grid,
+            .dash-health-grid {
                 grid-template-columns: repeat(2, minmax(0, 1fr));
             }
-            .dash-info-card { grid-column: auto; }
+            .dash-info-card,
+            .dash-health-card { grid-column: auto; }
+            .dash-health-gpu { grid-column: 1 / -1; }
         }
 
         @media (max-width: 768px) {
@@ -629,7 +845,8 @@
             }
             .dash-grid,
             .dash-command-grid,
-            .dash-metric-grid {
+            .dash-metric-grid,
+            .dash-health-grid {
                 grid-template-columns: 1fr 1fr;
             }
             /* Media tiles (Live / Recordings / Trips) stay 3 across so the
@@ -644,15 +861,22 @@
             }
             .dash-location-card,
             .dash-actions-card,
-            .dash-info-card {
+            .dash-info-card,
+            .dash-health-card {
                 grid-column: 1 / -1;
             }
+            .dash-health-grid {
+                grid-template-columns: 1fr;
+            }
+            .dash-health-gpu { grid-column: auto; }
+            .dash-health-tile { min-height: 100px; }
         }
     </style>
 
     <script src="../shared/auth.js"></script>
     <script src="../shared/pwa-init.js?v=index1"></script>
     <script src="../shared/core.js"></script>
+    <script src="../shared/performance-lite.js?v=1"></script>
     <script src="../shared/update-flow.js"></script>
     <script src="../shared/map.js?v=1"></script>
     <script>
@@ -663,6 +887,7 @@
 
         BYD.dashboard = {
             lastStatus: null,
+            lastPerformance: null,
             command: function(btn, url, payload) {
                 if (!btn || btn.classList.contains('pending')) return;
                 btn.classList.add('pending');
@@ -701,6 +926,77 @@
                 if (overall === 1) lockEl.textContent = BYD.i18n.t('dashboard.status_locked') || 'Locked';
                 else if (overall === 2) lockEl.textContent = BYD.i18n.t('dashboard.status_unlocked') || 'Unlocked';
                 else lockEl.textContent = '--';
+            },
+            updateSystemHealth: function(data) {
+                if (!data) return;
+                this.lastPerformance = data;
+
+                function setMetric(id, value, decimals) {
+                    var el = document.getElementById(id);
+                    if (!el) return;
+                    if (value === null || value === undefined || value === '' || isNaN(value)) {
+                        el.textContent = '--';
+                        return;
+                    }
+                    if (typeof decimals === 'number') {
+                        el.textContent = Number(value).toFixed(decimals);
+                    } else {
+                        el.textContent = String(value);
+                    }
+                }
+
+                if (data.cpu) {
+                    var cores = data.cpu.cores || 1;
+                    var cpuSystem = Number(data.cpu.system || 0);
+                    var cpuAppDevice = Number(data.cpu.app || 0) / cores;
+                    setMetric('dashCpuValue', cpuSystem, cpuSystem >= 10 ? 0 : 1);
+                    setMetric('dashCpuAppValue', cpuAppDevice, cpuAppDevice >= 10 ? 0 : 1);
+                }
+
+                if (data.memory) {
+                    var memUsage = Number(data.memory.usagePercent || 0);
+                    var appMem = Number(data.memory.appTotalMb || 0);
+                    setMetric('dashMemValue', memUsage, memUsage >= 10 ? 0 : 1);
+                    setMetric('dashMemAppValue', appMem, appMem >= 100 ? 0 : 1);
+                }
+
+                if (data.gpu) {
+                    var gpuUsage = Number(data.gpu.usage || 0);
+                    var gpuFreq = Number(data.gpu.freqMhz || 0);
+                    var gpuSource = data.gpu.source || 'unavailable';
+                    var badge = document.getElementById('dashGpuSourceBadge');
+                    var hint = document.getElementById('dashGpuHint');
+                    setMetric('dashGpuValue', gpuUsage, gpuUsage >= 10 ? 0 : 1);
+                    setMetric('dashGpuFreqValue', gpuFreq, gpuFreq >= 100 ? 0 : 1);
+
+                    if (badge) {
+                        var badgeText = '';
+                        var badgeClass = '';
+                        if (gpuSource === 'frequency-ratio') {
+                            badgeText = BYD.i18n.t('dashboard.gpu_source_estimated') || 'Estimated';
+                            badgeClass = 'estimated';
+                        } else if (gpuSource === 'busy-counter') {
+                            badgeText = BYD.i18n.t('dashboard.gpu_source_measured') || 'Measured';
+                            badgeClass = 'measured';
+                        } else if (gpuSource === 'driver-load') {
+                            badgeText = BYD.i18n.t('dashboard.gpu_source_driver') || 'Driver';
+                            badgeClass = 'driver';
+                        }
+
+                        badge.hidden = !badgeText;
+                        badge.textContent = badgeText || '--';
+                        badge.classList.remove('estimated', 'measured', 'driver');
+                        if (badgeClass) badge.classList.add(badgeClass);
+                    }
+
+                    if (hint) {
+                        var hintKey = 'dashboard.gpu_source_unknown_hint';
+                        if (gpuSource === 'frequency-ratio') hintKey = 'dashboard.gpu_source_estimated_hint';
+                        else if (gpuSource === 'busy-counter') hintKey = 'dashboard.gpu_source_measured_hint';
+                        else if (gpuSource === 'driver-load') hintKey = 'dashboard.gpu_source_driver_hint';
+                        hint.textContent = BYD.i18n.t(hintKey) || 'Waiting for live performance data.';
+                    }
+                }
             },
             updateFromStatus: function(status) {
                 if (!status) return;
@@ -801,6 +1097,15 @@
             if (BYD.map) BYD.map.init();
             BYD.dashboard.refreshVehicleState();
             setInterval(function() { BYD.dashboard.refreshVehicleState(); }, 6000);
+            if (BYD.performanceLite) {
+                BYD.performanceLite.init({
+                    updateIntervalMs: 4000,
+                    heartbeatIntervalMs: 5000,
+                    onData: function(data) {
+                        BYD.dashboard.updateSystemHealth(data);
+                    }
+                });
+            }
         });
 
         // Hero 3D vehicle. Mounts via OverdriveAppShell.mountVehicleCanvas
