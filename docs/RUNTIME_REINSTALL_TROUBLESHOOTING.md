@@ -98,6 +98,17 @@ adb -s 100.65.51.10:5555 shell sed -n '1,220p' /data/local/tmp/start_acc_sentry.
 adb -s 100.65.51.10:5555 shell dumpsys package com.overdrive.app | grep -E 'versionCode=|versionName=|codePath=|legacyNativeLibraryDir='
 ```
 
+### Critical remote-debugging daemons
+
+For live runtime experiments, protect these processes:
+
+- `adbd`
+- `tailscaled`
+
+Those two are the remote access path. OverDrive process-isolation work should
+target only app-owned/watchdog daemons unless the task is specifically about the
+transport itself.
+
 ---
 
 ## 4. Safe cleanup that preserves Tailscale
@@ -315,6 +326,44 @@ So the remaining GPU question is now narrower:
 > pipeline / camera path still stays alive and keeps the GPU governor elevated.
 
 That is the next runtime bottleneck to investigate.
+
+---
+
+## 8. GPU / lag runtime isolation findings from June 16, 2026
+
+A separate focused playbook now exists:
+
+- `docs/GPU_PIPELINE_RUNTIME_ISOLATION.md`
+
+Short version of what was proven live:
+
+### What we tried
+
+1. kept `adbd` and `tailscaled` alive
+2. killed `sentry_daemon`
+3. started only `byd_cam_daemon`
+4. forced the pano pipeline on via `/api/bs/enable`
+5. returned to baseline by disabling BS and stopping `byd_cam_daemon`
+
+### Result
+
+| Step | Result |
+|---|---|
+| kill `sentry_daemon` | GPU stayed low |
+| start idle `byd_cam_daemon` | CPU rose, GPU stayed low |
+| force pano pipeline start | GPU clock and load jumped hard |
+
+### Current visible lagging cause
+
+The currently visible lagging state is:
+
+- `pipelineRunning=true`
+- `viewing=[1,2,3,4]`
+- high GPU clock / high performance monitor GPU ratio
+
+So the active lagging cause is currently understood as:
+
+> **the pano pipeline being alive**, not merely the presence of control daemons.
 
 the car was successfully put into:
 

@@ -1,0 +1,263 @@
+# OverDrive GPU Pipeline Runtime Isolation
+
+Live runtime notes from the June 16, 2026 daemon-isolation session on the BYD
+Seal U DMi (`overdrive`, `100.65.51.10:5555`).
+
+This document answers a narrow question:
+
+> **Which live process or state transition is actually responsible for GPU-heavy lag?**
+
+It is intentionally separate from the older historical lag write-up in
+`docs/LAG_AND_GPU_INVESTIGATION.md`, which mixes earlier SD-card, recording,
+and architecture findings.
+
+---
+
+## 1. The debugging rule that mattered most
+
+When doing live process isolation on the car, there are two daemons that must be
+treated as **remote-debugging critical infrastructure**:
+
+| Process | Why it must survive |
+|---|---|
+| `tailscaled` | Keeps the car reachable over Tailscale |
+| `adbd` | Keeps wireless ADB alive |
+
+Do **not** kill them during process-isolation experiments.
+
+---
+
+## 2. What we tested
+
+### Hypothesis matrix
+
+| Suspect | Why it was plausible | Result |
+|---|---|---|
+| `sentry_daemon` | Duplicate sentry daemons existed earlier and could have been wasting resources | **Not the GPU eater** |
+| idle `byd_cam_daemon` | Main OverDrive daemon; owns the pano/camera stack | **CPU-heavy but not GPU-heavy by itself** |
+| pano pipeline running (`pipelineRunning=true`) | Owns active panoramic camera processing | **Yes — this is the GPU-heavy state** |
+
+---
+
+## 3. Safe commands used
+
+All commands below assume Git Bash on Windows:
+
+```bash
+export MSYS_NO_PATHCONV=1
+export MSYS2_ARG_CONV_EXCL='*'
+CAR='-s 100.65.51.10:5555'
+```
+
+### 3.1 Critical remote path sanity check
+
+```bash
+adb $CAR shell 'ps -A | grep -E "adbd|tailscaled" | sed -n "1,10p"'
+```
+
+### 3.2 Process / GPU snapshot
+
+```bash
+adb $CAR shell '
+ps -A | grep -E "byd_cam_daemon|mm-qcamera-daemon|surfaceflinger|sentry_daemon|acc_sentry_daemon" | sed -n "1,20p"
+echo ---
+cat /sys/class/kgsl/kgsl-3d0/gpuclk 2>/dev/null
+echo ---
+top -n 1 -b | grep -E "byd_cam_daemon|mm-qcamera-daemon|surfaceflinger|sentry_daemon|acc_sentry_daemon" | sed -n "1,12p"
+'
+```
+
+### 3.3 Start only `byd_cam_daemon` manually
+
+```bash
+adb $CAR shell '
+APK=$(pm path com.overdrive.app 2>/dev/null | head -n 1 | sed "s/^package://")
+LIB=$(dirname "$APK")/lib/arm64
+OUT=/storage/emulated/0/Android/data/com.overdrive.app/files
+rm -f /data/local/tmp/camera_daemon.disabled /data/local/tmp/camera_daemon.lock /data/local/tmp/cam_manual_measure.log 2>/dev/null
+CLASSPATH=/system/framework/bmmcamera.jar:$APK \
+app_process -Djava.library.path=$LIB:/system/lib64:/vendor/lib64:/product/lib64:/odm/lib64 \
+  /system/bin --nice-name=byd_cam_daemon \
+  com.overdrive.app.daemon.CameraDaemon $OUT $LIB \
+  > /data/local/tmp/cam_manual_measure.log 2>&1 &
+'
+```
+
+### 3.4 Force the pano pipeline on (without recording)
+
+```bash
+adb $CAR shell 'curl -s -X POST http://127.0.0.1:8080/api/bs/enable'
+adb $CAR shell 'curl -s http://127.0.0.1:8080/api/bs/state'
+adb $CAR shell 'curl -s http://127.0.0.1:8080/status'
+```
+
+### 3.5 Capture performance API snapshot
+
+```bash
+adb $CAR shell '
+curl -s -X POST http://127.0.0.1:8080/api/performance/connect \
+  -H "Content-Type: application/json" \
+  -d "{\"clientId\":\"gpu-isolation\"}" >/dev/null
+curl -s http://127.0.0.1:8080/api/performance
+curl -s -X POST http://127.0.0.1:8080/api/performance/disconnect \
+  -H "Content-Type: application/json" \
+  -d "{\"clientId\":\"gpu-isolation\"}" >/dev/null
+'
+```
+
+### 3.6 Return to low-GPU baseline
+
+```bash
+adb $CAR shell '
+curl -s -X POST http://127.0.0.1:8080/api/bs/disable >/dev/null 2>&1 || true
+touch /data/local/tmp/camera_daemon.disabled 2>/dev/null
+for p in /proc/[0-9]*; do
+  pid=${p##*/}
+  cmd=$(tr "\000" " " < "$p/cmdline" 2>/dev/null)
+  case "$cmd" in
+    *byd_cam_daemon*|*start_cam_daemon.sh*) kill -9 "$pid" 2>/dev/null ;;
+  esac
+done
+'
+```
+
+---
+
+## 4. What we observed
+
+### 4.1 `sentry_daemon` is not the GPU eater
+
+At one point, `byd_cam_daemon` was already absent and only `sentry_daemon`
+remained from the OverDrive side. In that state:
+
+- GPU clock was `320000000` (`320 MHz`)
+- killing `sentry_daemon` did **not** materially lower GPU further
+
+**Conclusion:** `sentry_daemon` is not the GPU-heavy component.
+
+---
+
+### 4.2 Idle `byd_cam_daemon` is CPU-heavy, but not GPU-heavy
+
+After starting only `byd_cam_daemon`, but before forcing the pano pipeline:
+
+- `byd_cam_daemon` appeared and consumed significant CPU
+  - live `top`: around `237%`
+  - `/api/performance.cpu.app`: around `295.4`
+- but GPU stayed low:
+  - GPU clock: `320 MHz`
+  - `/api/performance.gpu.usage`: `49.2`
+  - `/api/performance.gpu.source`: `frequency-ratio`
+- runtime state stayed idle:
+  - `pipelineRunning=false`
+  - `gpuSurveillance=false`
+  - `viewing=[]`
+  - `active=[]`
+
+**Conclusion:** the daemon process existing is not enough to explain GPU lag.
+
+---
+
+### 4.3 The real GPU jump happens when the pano pipeline starts
+
+To isolate the actual expensive transition, we used:
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/api/bs/enable
+```
+
+This route cold-starts the pano pipeline asynchronously before arming the blind-spot
+lane (`StreamingApiHandler.handleBsEnable()` calls `ensurePanoStartedNonBlocking(...)`).
+
+Observed live immediately after:
+
+- `/status.recordingStatus.pipelineRunning = true`
+- `/status.gpuSurveillance = true`
+- `/status.viewing = [1,2,3,4]`
+- `/status.active = [1,2,3,4]`
+- `/api/performance.gpu` jumped to:
+  - `usage = 92.3`
+  - `freqMhz = 600`
+  - `source = "frequency-ratio"`
+
+**Conclusion:** this is the GPU-heavy state. The expensive thing is not the daemon
+shell or the control process — it is the active pano/camera pipeline.
+
+---
+
+## 5. What we proved about blind-spot rendering
+
+The hidden-lane render gating patch is working.
+
+With blind-spot armed but not visible:
+
+```json
+{
+  "enabled": true,
+  "running": true,
+  "visible": false,
+  "panoPipelineRunning": true,
+  "laneArmed": true,
+  "renderingActive": false
+}
+```
+
+That means:
+
+- blind-spot lane is **armed**
+- overlay is **hidden**
+- PASS 1C blind-spot rendering is **not currently active**
+
+So the hidden blind-spot lane itself is no longer the always-on GPU sink.
+
+---
+
+## 6. What is currently visible as the lagging cause
+
+The live runtime picture is now:
+
+| State | GPU impact | Interpretation |
+|---|---|---|
+| `sentry_daemon` only | low | not the issue |
+| `byd_cam_daemon` idle, `pipelineRunning=false` | low GPU, high CPU | daemon exists but pano pipeline is not active |
+| `pipelineRunning=true`, `viewing=[1,2,3,4]` | high | **this is the lagging state** |
+
+So the currently visible lagging cause is:
+
+> **the pano pipeline being alive**, not merely the presence of background daemons.
+
+---
+
+## 7. Caveat about the GPU number itself
+
+The GPU number shown in `/api/performance` is still often:
+
+```json
+"source":"frequency-ratio"
+```
+
+So values like:
+
+- `49.2 @ 320 MHz`
+- `71.5 @ 465 MHz`
+- `92.3 @ 600 MHz`
+
+should be interpreted as **governor-frequency ratio**, not guaranteed true busy-time.
+
+That said, the before/after direction still matters:
+
+- `320 MHz` idle floor
+- `600 MHz` after pano pipeline start
+
+is strong enough to identify the expensive runtime transition.
+
+---
+
+## 8. Practical next step
+
+The next bug to chase is no longer "which daemon exists?" but:
+
+> **what code path keeps `pipelineRunning=true` when the user expects the pano
+> pipeline to be off?**
+
+That is now the highest-value lag investigation target.

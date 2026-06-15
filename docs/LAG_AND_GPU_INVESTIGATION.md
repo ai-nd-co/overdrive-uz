@@ -64,6 +64,21 @@ So the remaining issue is broader than PASS 1C alone: the pano pipeline / camera
 path can still stay active and keep the GPU governor elevated even after the
 hidden blind-spot renderer is gated off.
 
+Another focused runtime playbook now exists at:
+
+- `docs/GPU_PIPELINE_RUNTIME_ISOLATION.md`
+
+That newer document records the June 16 daemon-isolation session that proved:
+
+- `sentry_daemon` is **not** the GPU eater
+- idle `byd_cam_daemon` is **CPU-heavy but not GPU-heavy**
+- the major GPU jump happens when the **pano pipeline is actually running**
+
+So the current visible lag driver is best described as:
+
+> **pano pipeline active** (`pipelineRunning=true`, `viewing=[1,2,3,4]`), not
+> just "a daemon exists".
+
 ## 1. The problem
 
 While **driving**, the head-unit tablet lags: the keyboard appears with delay, the navigator stutters, and the reverse camera opens slowly. The recording pipeline runs the four surround (AVM) cameras continuously.
