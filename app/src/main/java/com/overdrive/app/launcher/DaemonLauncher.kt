@@ -190,13 +190,19 @@ class DaemonLauncher(
             return listOf(
                 "#!/system/bin/sh",
                 "# AccSentryDaemon Watchdog Script",
-                "APK_PATH=\"$apkPath\"",
+                "APK_PATH=\"\"",
+                "APK_PATH_FALLBACK=\"$apkPath\"",
                 "CLS=\"com.overdrive.app.daemon.AccSentryDaemon\"",
                 "PROCESS_NAME=\"$ACC_SENTRY_DAEMON_PROCESS\"",
                 "LOG_FILE=\"$ACC_SENTRY_DAEMON_LOG\"",
                 "LOCK_FILE=\"$lockFile\"",
                 "SENTINEL=\"/data/local/tmp/acc_sentry_daemon.disabled\"",
                 "PROXY_ARGS=\"$proxyArgs\"",
+                "",
+                "resolve_apk_path() {",
+                "  APK_PATH=\"\\$(pm path com.overdrive.app 2>/dev/null | head -n 1 | sed 's/^package://')\"",
+                "  if [ -z \"\$APK_PATH\" ]; then APK_PATH=\"\$APK_PATH_FALLBACK\"; fi",
+                "}",
                 "",
                 "/system/bin/device_config put activity_manager max_phantom_processes 2147483647 > /dev/null 2>&1",
                 "",
@@ -227,6 +233,13 @@ class DaemonLauncher(
                 "  if [ -f \"\$SENTINEL\" ]; then",
                 "    echo \"[\$(date)] Daemon disabled by user (sentinel file exists). Exiting watchdog.\" >> \"\$LOG_FILE\"",
                 "    exit 0",
+                "  fi",
+                "",
+                "  resolve_apk_path",
+                "  if [ -z \"\$APK_PATH\" ] || [ ! -f \"\$APK_PATH\" ]; then",
+                "    echo \"[\$(date)] APK path unavailable (resolved='\$APK_PATH') — retrying in 5s...\" >> \"\$LOG_FILE\"",
+                "    sleep 5",
+                "    continue",
                 "  fi",
                 "",
                 "  echo \"[\$(date)] Starting Daemon...\" >> \"\$LOG_FILE\"",
@@ -273,7 +286,7 @@ class DaemonLauncher(
             // Backgrounded (trailing &) so the log poller can supervise it
             // while it runs; $! is captured into DAEMON_PID below.
             val appProcessLine =
-                "  CLASSPATH=$apkPath app_process " +
+                "  CLASSPATH=\"\$APK_PATH\" app_process " +
                 "${proxyArgs}/system/bin " +
                 "--nice-name=$TELEGRAM_DAEMON_PROCESS " +
                 "com.overdrive.app.daemon.TelegramBotDaemon >> \"\$LOG_FILE\" 2>&1 &"
@@ -281,11 +294,18 @@ class DaemonLauncher(
             return listOf(
                 "#!/system/bin/sh",
                 "# TelegramBotDaemon Watchdog Script",
+                "APK_PATH=\"\"",
+                "APK_PATH_FALLBACK=\"$apkPath\"",
                 "LOG_FILE=\"$TELEGRAM_DAEMON_LOG\"",
                 "LOCK_FILE=\"/data/local/tmp/telegram_bot_daemon.lock\"",
                 "SENTINEL=\"/data/local/tmp/telegram_bot_daemon.disabled\"",
                 "RETRY_COUNT=0",
                 "HEALTHY_UPTIME_SEC=300",
+                "",
+                "resolve_apk_path() {",
+                "  APK_PATH=\"\\$(pm path com.overdrive.app 2>/dev/null | head -n 1 | sed 's/^package://')\"",
+                "  if [ -z \"\$APK_PATH\" ]; then APK_PATH=\"\$APK_PATH_FALLBACK\"; fi",
+                "}",
                 "",
                 "while true; do",
                 // Catch a log left oversized by a previous run before relaunch;
@@ -294,6 +314,12 @@ class DaemonLauncher(
                 "  if [ -f \"\$SENTINEL\" ]; then",
                 "    echo \"[\$(date)] Daemon disabled by user (sentinel file exists). Exiting watchdog.\" >> \"\$LOG_FILE\"",
                 "    exit 0",
+                "  fi",
+                "  resolve_apk_path",
+                "  if [ -z \"\$APK_PATH\" ] || [ ! -f \"\$APK_PATH\" ]; then",
+                "    echo \"[\$(date)] APK path unavailable (resolved='\$APK_PATH') — retrying in 5s...\" >> \"\$LOG_FILE\"",
+                "    sleep 5",
+                "    continue",
                 "  fi",
                 "  echo \"[\$(date)] Starting TelegramBotDaemon...\" >> \"\$LOG_FILE\"",
                 "  START_EPOCH=\$(awk '{print int(\$1)}' /proc/uptime 2>/dev/null || date +%s)",
@@ -351,21 +377,35 @@ class DaemonLauncher(
             // daemon is the highest-volume stdout logger, so real-time
             // bounding of cam_daemon.log (the UI-shown file) matters most here.
             val appProcessLine =
-                "  CLASSPATH=/system/framework/bmmcamera.jar:$apkPath app_process " +
-                "-Djava.library.path=$nativeLibDir:/system/lib64:/vendor/lib64:/product/lib64:/odm/lib64 " +
+                "  CLASSPATH=/system/framework/bmmcamera.jar:\$APK_PATH app_process " +
+                "-Djava.library.path=\$NATIVE_LIB_DIR:/system/lib64:/vendor/lib64:/product/lib64:/odm/lib64 " +
                 "${proxyArgs}/system/bin " +
                 "--nice-name=$CAMERA_DAEMON_PROCESS " +
                 "com.overdrive.app.daemon.CameraDaemon " +
-                "$outputDir $nativeLibDir >> \"\$LOG_FILE\" 2>&1 &"
+                "$outputDir \$NATIVE_LIB_DIR >> \"\$LOG_FILE\" 2>&1 &"
 
             return listOf(
                 "#!/system/bin/sh",
                 "# CameraDaemon Watchdog Script",
+                "APK_PATH=\"\"",
+                "APK_PATH_FALLBACK=\"$apkPath\"",
+                "NATIVE_LIB_DIR=\"\"",
+                "NATIVE_LIB_DIR_FALLBACK=\"$nativeLibDir\"",
                 "LOG_FILE=\"$CAMERA_DAEMON_LOG\"",
                 "LOCK_FILE=\"/data/local/tmp/camera_daemon.lock\"",
                 "SENTINEL=\"/data/local/tmp/camera_daemon.disabled\"",
                 "RETRY_COUNT=0",
                 "HEALTHY_UPTIME_SEC=300",
+                "resolve_runtime_paths() {",
+                "  APK_PATH=\"\\$(pm path com.overdrive.app 2>/dev/null | head -n 1 | sed 's/^package://')\"",
+                "  if [ -z \"\$APK_PATH\" ]; then APK_PATH=\"\$APK_PATH_FALLBACK\"; fi",
+                "  if [ -n \"\$APK_PATH\" ]; then",
+                "    NATIVE_LIB_DIR=\"\$(dirname \"\$APK_PATH\")/lib/arm64\"",
+                "  fi",
+                "  if [ -z \"\$NATIVE_LIB_DIR\" ] || [ ! -d \"\$NATIVE_LIB_DIR\" ]; then",
+                "    NATIVE_LIB_DIR=\"\$NATIVE_LIB_DIR_FALLBACK\"",
+                "  fi",
+                "}",
                 // Record THIS supervisor loop's PID so the kill-readers
                 // (CameraDaemon.killWatchdogWrapper, the Telegram stop handlers)
                 // can target the watchdog precisely instead of falling back to
@@ -381,6 +421,17 @@ class DaemonLauncher(
                 "  if [ -f \"\$SENTINEL\" ]; then",
                 "    echo \"[\$(date)] Daemon disabled by user (sentinel file exists). Exiting watchdog.\" >> \"\$LOG_FILE\"",
                 "    exit 0",
+                "  fi",
+                "  resolve_runtime_paths",
+                "  if [ -z \"\$APK_PATH\" ] || [ ! -f \"\$APK_PATH\" ]; then",
+                "    echo \"[\$(date)] APK path unavailable (resolved='\$APK_PATH') — retrying in 5s...\" >> \"\$LOG_FILE\"",
+                "    sleep 5",
+                "    continue",
+                "  fi",
+                "  if [ -z \"\$NATIVE_LIB_DIR\" ] || [ ! -d \"\$NATIVE_LIB_DIR\" ]; then",
+                "    echo \"[\$(date)] Native lib dir unavailable (resolved='\$NATIVE_LIB_DIR') — retrying in 5s...\" >> \"\$LOG_FILE\"",
+                "    sleep 5",
+                "    continue",
                 "  fi",
                 "  echo \"[\$(date)] Starting CameraDaemon...\" >> \"\$LOG_FILE\"",
                 "  START_EPOCH=\$(awk '{print int(\$1)}' /proc/uptime 2>/dev/null || date +%s)",
