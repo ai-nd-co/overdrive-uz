@@ -121,6 +121,24 @@ app_process -Djava.library.path=$LIB:/system/lib64:/vendor/lib64:/product/lib64:
 '
 ```
 
+### 3.3a If the launching shell drops, do NOT panic
+
+During live validation, the shell that launched `byd_cam_daemon` sometimes
+returned early or disconnected before any trailing verification command ran.
+That pattern alone is **not** evidence of failure.
+
+Use this immediate follow-up instead:
+
+```bash
+adb $CAR get-state
+adb $CAR shell 'ps -A | grep -E "byd_cam_daemon|adbd|tailscaled"'
+adb $CAR shell 'sed -n "1,80p" /data/local/tmp/cam_manual_validate.log 2>/dev/null || true'
+adb $CAR shell 'curl -s http://127.0.0.1:8080/status | head -c 900; echo'
+```
+
+If the process is present and the log begins with `=== CAMERA DAEMON STARTING ===`,
+the launch succeeded.
+
 ### 3.4 Force the pano pipeline on (without recording)
 
 ```bash

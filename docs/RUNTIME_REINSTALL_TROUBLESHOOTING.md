@@ -70,6 +70,34 @@ Notes:
 - `adb connect` can still fail if Wireless ADB is off or stuck, even when
   Tailscale is healthy.
 
+### False-negative shell pattern after daemon relaunch
+
+One recurring trap during this session:
+
+- the `adb shell` that launched `byd_cam_daemon` sometimes returned an odd
+  status or dropped before the trailing `ps` / `log` checks finished
+- **that did not mean the daemon launch failed**
+
+The safe interpretation is:
+
+> a dropped post-launch shell is inconclusive; always reconnect and verify the
+> process/log state before retrying or killing anything
+
+Use this verification sequence after any background relaunch:
+
+```powershell
+adb -s 100.65.51.10:5555 get-state
+adb -s 100.65.51.10:5555 shell ps -A | grep -E 'byd_cam_daemon|adbd|tailscaled'
+adb -s 100.65.51.10:5555 shell sed -n '1,80p' /data/local/tmp/cam_manual_validate.log
+adb -s 100.65.51.10:5555 shell curl -s http://127.0.0.1:8080/status
+```
+
+If `byd_cam_daemon` is running and the log starts with:
+
+- `=== CAMERA DAEMON STARTING ===`
+
+then the launch worked, even if the original shell looked broken.
+
 ---
 
 ## 3. Safe live inspection commands
@@ -184,6 +212,29 @@ and derive the current native lib dir from that at launch time.
 
 This fix needs to be deployed to the car in a fresh build to fully remove the
 reinstall-path fragility.
+
+### Another live install nuance
+
+On the flaky remote link, `adb install -r` can fail with a transport-corrupted
+streamed APK, for example:
+
+- `INSTALL_PARSE_FAILED_NOT_APK`
+
+When that happens, do **not** assume the APK is bad. Prefer:
+
+```powershell
+adb -s 100.65.51.10:5555 push app\build\outputs\apk\debug\app-arm64-v8a-debug.apk /data/local/tmp/overdrive-debug.apk
+adb -s 100.65.51.10:5555 shell pm install -r /data/local/tmp/overdrive-debug.apk
+```
+
+After every successful install, re-resolve the package path:
+
+```powershell
+adb -s 100.65.51.10:5555 shell pm path com.overdrive.app
+```
+
+because Android will usually assign a new `/data/app/com.overdrive.app-...`
+directory.
 
 ---
 
