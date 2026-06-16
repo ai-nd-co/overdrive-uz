@@ -4879,9 +4879,8 @@ public class CameraDaemon {
             com.overdrive.app.monitor.PerformanceMonitor perfMonitor =
                 com.overdrive.app.monitor.PerformanceMonitor.getInstance();
             perfMonitor.init(sharedAppContext);
-            perfMonitor.start();
             
-            log("Performance Monitor initialized successfully");
+            log("Performance Monitor initialized successfully (on-demand)");
             
             // Initialize SOC History Database for persistent battery tracking
             com.overdrive.app.monitor.SocHistoryDatabase socDb =
