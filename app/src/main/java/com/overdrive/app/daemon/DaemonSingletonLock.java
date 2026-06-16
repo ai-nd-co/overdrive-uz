@@ -55,8 +55,17 @@ final class DaemonSingletonLock {
             closeQuietly(handle);
             return null;
         }
-        handle.setLength(0);
-        handle.writeBytes(String.valueOf(ownerPid));
+        try {
+            handle.setLength(0);
+            handle.writeBytes(String.valueOf(ownerPid));
+        } catch (IOException e) {
+            // PID stamping failed after the lock was taken — unwind the partial
+            // acquire (drop the lock + close the handle) before propagating so
+            // we don't leak the FileLock/RandomAccessFile.
+            try { lock.release(); } catch (Exception ignored) { /* best effort */ }
+            closeQuietly(handle);
+            throw e;
+        }
         return new DaemonSingletonLock(file, handle, lock);
     }
 

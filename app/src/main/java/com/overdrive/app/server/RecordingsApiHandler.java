@@ -275,10 +275,23 @@ public class RecordingsApiHandler {
         return handle(method, path, body, out);
     }
     
-    // Background thumbnail generator
-    private static final java.util.concurrent.ExecutorService thumbExecutor = 
+    // Background thumbnail generator for INTERACTIVE /thumb misses.
+    private static final java.util.concurrent.ExecutorService thumbExecutor =
         java.util.concurrent.Executors.newSingleThreadExecutor();
     private static final Set<String> pendingThumbs = java.util.Collections.synchronizedSet(new HashSet<>());
+
+    // Separate executor for finalize-time EAGER pregeneration, kept distinct
+    // from thumbExecutor so a backlog (boot reconcile, fast segment rotation) or
+    // a single stuck MediaMetadataRetriever decode of a warm job never delays a
+    // user-visible /thumb request. Bounded queue + abort-on-full: under a burst
+    // we drop excess warm jobs (they fall back to lazy-on-view) rather than pile
+    // up unbounded work behind the single worker.
+    private static final java.util.concurrent.ThreadPoolExecutor pregenExecutor =
+        new java.util.concurrent.ThreadPoolExecutor(
+            1, 1, 30, java.util.concurrent.TimeUnit.SECONDS,
+            new java.util.concurrent.ArrayBlockingQueue<>(64),
+            new java.util.concurrent.ThreadPoolExecutor.AbortPolicy());
+    static { pregenExecutor.allowCoreThreadTimeOut(true); }
     
     /**
      * Serve a cached thumbnail for a video file.
@@ -375,6 +388,67 @@ public class RecordingsApiHandler {
         out.flush();
     }
     
+    /**
+     * Eagerly generate + cache the thumbnail for a freshly-finalised recording
+     * so the recordings list never has to decode a video frame on the fly when
+     * the clip is first viewed. Called from the finalize/index chokepoint
+     * ({@link com.overdrive.app.daemon.RecordingsIndexFileWatcher}).
+     *
+     * <p>Non-blocking and idempotent: returns immediately, skips when a hero
+     * JPEG or a cached thumb already exists, dedups in-flight work via
+     * {@code pendingThumbs}, and runs the decode on the shared background
+     * {@code thumbExecutor} — so it is safe to call from the inotify thread.
+     * This spreads the one-decode-per-segment cost out over time instead of
+     * bursting many {@code MediaMetadataRetriever} decodes when the user opens
+     * the list.
+     */
+    public static void pregenerateThumbnail(File videoFile) {
+        if (videoFile == null) return;
+        final String filename = videoFile.getName();
+        // Only video segments get frame thumbnails.
+        if (!filename.toLowerCase(Locale.US).endsWith(".mp4")) return;
+
+        File cacheDir = new File(getThumbnailCacheDir());
+        if (!cacheDir.exists()) cacheDir.mkdirs();
+
+        String thumbName = filename.replace(".mp4", ".jpg");
+        File thumbFile = new File(cacheDir, thumbName);
+
+        // A v3 hero JPEG (surveillance peak frame) already covers this clip —
+        // nothing to generate.
+        File heroSibling = findSiblingJpeg(thumbName);
+        if (heroSibling != null && heroSibling.exists() && heroSibling.length() > 0) return;
+        // Already cached.
+        if (thumbFile.exists() && thumbFile.length() > 0) return;
+
+        if (pendingThumbs.add(filename)) {
+            final File vf = videoFile;
+            final File tf = thumbFile;
+            final String fn = filename;
+            try {
+                pregenExecutor.execute(() -> {
+                    try {
+                        byte[] data = generateThumbnail(vf);
+                        if (data != null) {
+                            try (FileOutputStream fos = new FileOutputStream(tf)) {
+                                fos.write(data);
+                            }
+                        }
+                    } catch (Exception e) {
+                        CameraDaemon.log("Pregen thumb failed (" + fn + "): " + e.getMessage());
+                    } finally {
+                        pendingThumbs.remove(fn);
+                    }
+                });
+            } catch (java.util.concurrent.RejectedExecutionException rej) {
+                // Pregen queue is full — drop this warm job (it regenerates
+                // lazily on first view) and release the dedup slot so the
+                // pending set never leaks.
+                pendingThumbs.remove(fn);
+            }
+        }
+    }
+
     /**
      * Generate a thumbnail from a video file using MediaMetadataRetriever.
      * Extracts frame at 1 second mark, scales to 160x90 for efficiency.

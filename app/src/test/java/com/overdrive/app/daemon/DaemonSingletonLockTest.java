@@ -82,4 +82,34 @@ public class DaemonSingletonLockTest {
         lock.release();
         assertFalse(new File(path).exists());
     }
+
+    @Test(expected = java.io.IOException.class)
+    public void acquire_unopenablePath_propagatesIOException() throws Exception {
+        // Parent directory does not exist → RandomAccessFile("rw") throws.
+        // Asserts the error path propagates (the same path the partial-acquire
+        // unwind guards) rather than returning a half-initialised handle.
+        String bad = new File(System.getProperty("java.io.tmpdir"),
+                "od-no-such-dir-" + System.nanoTime() + "/x.lock").getAbsolutePath();
+        DaemonSingletonLock.acquire(bad, 1);
+    }
+
+    @Test
+    public void acquire_afterFailedAttempt_pathStillAcquirable() throws Exception {
+        // A failed acquire on a bad path must not corrupt global lock state:
+        // a subsequent acquire on a good path still works.
+        String bad = new File(System.getProperty("java.io.tmpdir"),
+                "od-no-such-dir-" + System.nanoTime() + "/x.lock").getAbsolutePath();
+        try {
+            DaemonSingletonLock.acquire(bad, 1);
+        } catch (java.io.IOException expected) {
+            // ok
+        }
+        String good = tmpLockPath();
+        DaemonSingletonLock lock = DaemonSingletonLock.acquire(good, 2);
+        try {
+            assertNotNull(lock);
+        } finally {
+            if (lock != null) lock.release();
+        }
+    }
 }

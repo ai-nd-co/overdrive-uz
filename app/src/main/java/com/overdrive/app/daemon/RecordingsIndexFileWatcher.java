@@ -216,6 +216,10 @@ public final class RecordingsIndexFileWatcher {
                     // which applies the same f.length()>0 guard.
                     if (f.length() > 0) {
                         RecordingsIndex.getInstance().upsert(f);
+                        // Warm the thumbnail cache now (background, non-blocking)
+                        // so the recordings list never decodes a video frame on
+                        // the fly when this clip is first viewed.
+                        com.overdrive.app.server.RecordingsApiHandler.pregenerateThumbnail(f);
                     }
                 } else if ((action & (FileObserver.DELETE | FileObserver.MOVED_FROM)) != 0) {
                     RecordingsIndex.getInstance().remove(path);

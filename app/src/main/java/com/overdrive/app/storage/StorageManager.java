@@ -313,6 +313,10 @@ public class StorageManager {
     private static final String DEFERRED_SURVEILLANCE = "surveillance";
     private static final String DEFERRED_PROXIMITY = "proximity";
     private static final String DEFERRED_TRIPS = "trips";
+    // Free-space floor below which requestRecordingsCleanup() kicks an immediate
+    // async cleanup instead of waiting for the next periodic tick. Kept a touch
+    // above the periodic ticker's 200 MB hard low-disk escape so we react first.
+    private static final long EMERGENCY_FREE_BYTES = 300L * 1024 * 1024;
 
     // Per-category cleanup locks. The previous design used a single shared
     // monitor for every ensureXxxSpace / sweep / wipe call across all four
@@ -3230,6 +3234,41 @@ public class StorageManager {
      */
     public void requestRecordingsCleanup() {
         deferredCleanupDirs.add(DEFERRED_RECORDINGS);
+        // The recording start path no longer reserves space inline, so it would
+        // otherwise be blind to a critically-low volume until the next periodic
+        // tick (up to CLEANUP_INTERVAL_SECONDS away). Do a CHEAP synchronous
+        // free-space probe here (a statvfs, microseconds — NOT a cleanup pass)
+        // and, only when the volume is actually low, kick an immediate async
+        // cleanup off the caller's thread. The periodic ticker's low-disk
+        // escape remains the steady-state guarantee against ENOSPC; this just
+        // removes the worst-case latency on the one start that matters. A
+        // failed probe must never break recording start.
+        try {
+            long free = recordingsVolumeFreeBytes();
+            if (free >= 0 && free < EMERGENCY_FREE_BYTES) {
+                logWarn("Recordings volume low at recording start ("
+                    + formatSize(free) + " free) — kicking immediate async cleanup");
+                asyncCleanupExecutor.execute(() -> {
+                    try {
+                        ensureRecordingsSpace(0);
+                    } catch (Exception e) {
+                        logWarn("Immediate recordings cleanup failed: " + e.getMessage());
+                    }
+                });
+            }
+        } catch (Exception ignored) {
+            // best effort — never let a probe failure block the recorder
+        }
+    }
+
+    /** Free bytes on whichever volume recordings are currently written to. */
+    private long recordingsVolumeFreeBytes() {
+        switch (recordingsStorageType) {
+            case SD_CARD: return getSdCardFreeSpace();
+            case USB:     return getUsbFreeSpace();
+            case INTERNAL:
+            default:      return getInternalFreeSpace();
+        }
     }
 
     /**
