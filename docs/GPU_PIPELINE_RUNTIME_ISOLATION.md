@@ -610,6 +610,52 @@ Commit:
 
 That fix was deployed first because it carries no retention / deletion risk.
 
+### Live deployment follow-up (June 16, 2026)
+
+After the user explicitly confirmed that the configured retention cap is valid,
+the recordings-retention fix was deployed to the live car, followed by a
+single-flight cleanup hardening pass.
+
+Deployed commits:
+
+- `0bd40ed` `fix(storage): reap dvr recordings in retention cleanup`
+- `2d72afd` `fix(storage): make over-limit cleanup single-flight`
+
+Observed result on the car:
+
+| Metric | Before | After |
+|---|---:|---:|
+| normal recordings count | `2119` | `401` |
+| normal recordings size | `64.92 GB` | `15.31 GB` |
+| available space | `4.14 GB` | `44.46 GB` |
+| recordings usage | `405%` | `95%` |
+
+And the daemon returned to a clean idle state:
+
+| Signal | Live value |
+|---|---|
+| `pipelinePurpose` | `IDLE` |
+| `pipelineRunning` | `false` |
+| `acc` | `false` |
+
+The 5-second idle thread delta after convergence showed:
+
+| Thread | CPU delta over 5s |
+|---|---:|
+| `StorageCleanupAsync` | `98 ticks` |
+
+This is dramatically lower than the earlier pathological sample:
+
+- before retention convergence: `StorageCleanupAsync ≈ 992 ticks / 5s`
+- after convergence + single-flight: `StorageCleanupAsync ≈ 98 ticks / 5s`
+
+Interpretation:
+
+- the storage-retention bug was real
+- once `dvr_*.mp4` became reapable, cleanup could finally converge
+- the single-flight guard now prevents same-category over-limit protection from
+  piling up duplicate work
+
 ---
 
 ## 6. What is currently visible as the lagging cause
