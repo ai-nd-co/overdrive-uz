@@ -34,6 +34,8 @@
   ul.files li:hover { background: var(--panel2); }
   ul.files li.active { background: var(--accent); color: #04212e; font-weight: 600; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .select { background: var(--bg); color: var(--text); border: 1px solid var(--line);
+    border-radius: 7px; padding: 8px 10px; font-size: 13px; min-width: 220px; max-width: 100%; }
   button { background: var(--panel2); color: var(--text); border: 1px solid var(--line);
     padding: 8px 12px; border-radius: 7px; cursor: pointer; font-size: 13px; }
   button:hover { border-color: var(--accent); }
@@ -75,6 +77,16 @@
 
 <main>
   <div class="panel stack">
+    <div>
+      <h2>Launch app on ACC ON</h2>
+      <div class="row" style="margin-bottom:10px;">
+        <label class="toggle"><input type="checkbox" id="wakeLaunchEnabled" /> Enabled</label>
+        <button id="wakeLaunchRefresh">Refresh apps</button>
+        <button id="wakeLaunchTest">Launch now</button>
+      </div>
+      <select id="wakeLaunchSelect" class="select"></select>
+      <p class="hint">Select any launcher app. OverDrive will bring it to the foreground on a real ACC ON edge.</p>
+    </div>
     <div>
       <h2>Scenarios</h2>
       <ul class="files" id="fileList"></ul>
@@ -119,6 +131,8 @@
 <script>
 const api = (p, opt) => fetch('/api/automation' + p, Object.assign({ credentials: 'same-origin' }, opt));
 let current = null;
+let wakeApps = [];
+let wakeLaunch = { enabled: false, packageName: '', activityName: '', appLabel: '' };
 
 function toast(msg) {
   const t = document.getElementById('toast');
@@ -150,6 +164,98 @@ function renderState(s) {
 async function refreshState() {
   const s = await (await api('/state')).json();
   renderState(s);
+}
+
+async function refreshWakeLaunch() {
+  try {
+    const [appsResp, cfgResp] = await Promise.all([
+      fetch('/api/settings/launcher-apps', { credentials: 'same-origin' }),
+      fetch('/api/settings/wake-launch', { credentials: 'same-origin' })
+    ]);
+    const appsData = await appsResp.json();
+    const cfgData = await cfgResp.json();
+    wakeApps = appsData.apps || [];
+    wakeLaunch = {
+      enabled: !!cfgData.enabled,
+      packageName: cfgData.packageName || '',
+      activityName: cfgData.activityName || '',
+      appLabel: cfgData.appLabel || ''
+    };
+    const sel = document.getElementById('wakeLaunchSelect');
+    sel.innerHTML = '';
+    const none = document.createElement('option');
+    none.value = '';
+    none.textContent = '(No app selected)';
+    sel.appendChild(none);
+    let matched = false;
+    wakeApps.forEach(app => {
+      const opt = document.createElement('option');
+      opt.value = JSON.stringify({
+        packageName: app.packageName,
+        activityName: app.activityName,
+        label: app.label
+      });
+      opt.textContent = app.label + ' — ' + app.packageName;
+      if (app.packageName === wakeLaunch.packageName && app.activityName === wakeLaunch.activityName) {
+        opt.selected = true;
+        matched = true;
+      }
+      sel.appendChild(opt);
+    });
+    if (!matched && wakeLaunch.packageName) {
+      const opt = document.createElement('option');
+      opt.value = JSON.stringify({
+        packageName: wakeLaunch.packageName,
+        activityName: wakeLaunch.activityName,
+        label: wakeLaunch.appLabel || wakeLaunch.packageName
+      });
+      opt.textContent = (wakeLaunch.appLabel || wakeLaunch.packageName) + ' — ' + wakeLaunch.packageName + ' (saved)';
+      opt.selected = true;
+      sel.appendChild(opt);
+    }
+    document.getElementById('wakeLaunchEnabled').checked = !!wakeLaunch.enabled;
+  } catch (e) {
+    toast('wake-launch load failed');
+  }
+}
+
+async function saveWakeLaunch() {
+  const sel = document.getElementById('wakeLaunchSelect');
+  const enabled = document.getElementById('wakeLaunchEnabled').checked;
+  let payload = { enabled, packageName: '', activityName: '', appLabel: '' };
+  if (sel.value) {
+    try {
+      const parsed = JSON.parse(sel.value);
+      payload = {
+        enabled,
+        packageName: parsed.packageName || '',
+        activityName: parsed.activityName || '',
+        appLabel: parsed.label || ''
+      };
+    } catch (e) {}
+  }
+  const r = await fetch('/api/settings/wake-launch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'same-origin',
+    body: JSON.stringify(payload)
+  });
+  const d = await r.json();
+  if (!d.success) {
+    toast('wake-launch save failed');
+    return;
+  }
+  wakeLaunch = payload;
+  toast(enabled ? 'wake-launch enabled' : 'wake-launch saved');
+}
+
+async function testWakeLaunch() {
+  const r = await fetch('/api/settings/wake-launch/test', {
+    method: 'POST',
+    credentials: 'same-origin'
+  });
+  const d = await r.json();
+  toast(d && d.launched ? 'launch requested' : 'launch failed');
 }
 
 async function openScenario(name) {
@@ -210,6 +316,10 @@ document.getElementById('newBtn').onclick = () => {
 document.getElementById('enabledToggle').onchange = e => setFlag('enabled', e.target.checked);
 document.getElementById('liveToggle').onchange = e => setFlag('dryRun', !e.target.checked);
 document.getElementById('auditRefresh').onclick = refreshAudit;
+document.getElementById('wakeLaunchRefresh').onclick = refreshWakeLaunch;
+document.getElementById('wakeLaunchTest').onclick = testWakeLaunch;
+document.getElementById('wakeLaunchEnabled').onchange = saveWakeLaunch;
+document.getElementById('wakeLaunchSelect').onchange = saveWakeLaunch;
 document.querySelectorAll('[data-fire]').forEach(b => b.onclick = async () => {
   const type = b.getAttribute('data-fire');
   const r = await api('/fire', { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -221,6 +331,7 @@ document.querySelectorAll('[data-fire]').forEach(b => b.onclick = async () => {
 
 refreshState();
 refreshAudit();
+refreshWakeLaunch();
 </script>
 </body>
 </html>

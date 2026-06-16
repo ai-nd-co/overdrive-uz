@@ -81,6 +81,7 @@ object UnifiedConfigManager {
         unified.put("telemetryOverlay", JSONObject())
         unified.put("tripAnalytics", JSONObject())
         unified.put("oemDashcam", JSONObject())
+        unified.put("wakeLaunch", JSONObject())
         unified.put("version", 1)
         unified.put("lastModified", System.currentTimeMillis())
         
@@ -188,6 +189,9 @@ object UnifiedConfigManager {
         }
         val blindspot = config.optJSONObject("blindspot") ?: JSONObject().also {
             config.put("blindspot", it)
+        }
+        val wakeLaunch = config.optJSONObject("wakeLaunch") ?: JSONObject().also {
+            config.put("wakeLaunch", it)
         }
         
         // Surveillance defaults
@@ -298,6 +302,13 @@ object UnifiedConfigManager {
         }
         if (!reverseGeometry.has("sizePct")) reverseGeometry.put("sizePct", 56)
         if (!reverseGeometry.has("corner")) reverseGeometry.put("corner", "tr")
+
+        // Launch a user-selected external app when ACC turns on. Kept generic
+        // (package + launcher activity) so the feature is navigator-agnostic.
+        if (!wakeLaunch.has("enabled")) wakeLaunch.put("enabled", false)
+        if (!wakeLaunch.has("packageName")) wakeLaunch.put("packageName", "")
+        if (!wakeLaunch.has("activityName")) wakeLaunch.put("activityName", "")
+        if (!wakeLaunch.has("appLabel")) wakeLaunch.put("appLabel", "")
 
         // Telemetry Overlay defaults.
         //
@@ -1216,6 +1227,16 @@ object UnifiedConfigManager {
     @JvmStatic
     fun setNativeShell(nativeShell: JSONObject): Boolean {
         return updateSection("nativeShell", nativeShell)
+    }
+
+    @JvmStatic
+    fun getWakeLaunch(): JSONObject {
+        return loadConfig().optJSONObject("wakeLaunch") ?: JSONObject()
+    }
+
+    @JvmStatic
+    fun setWakeLaunch(wakeLaunch: JSONObject): Boolean {
+        return updateSection("wakeLaunch", wakeLaunch)
     }
 
 

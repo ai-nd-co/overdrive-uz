@@ -29,12 +29,17 @@ API + web editor at `/automation`. P3 = more triggers/actions + richer state.
   `GET/POST /state` (enabled + dryRun toggles), `GET /scenarios`, `GET/POST/DELETE /scenario`,
   `POST /fire` (manual test fire), `GET /audit`.
 - `assets/web/local/automation.html` editor: scenario list + code editor, Save/New/Delete,
-  Enabled and Live toggles with status pills, per-trigger test-fire buttons, and a live audit
-  view. Reached from the dashboard nav ("Automation") or `/automation`.
+  Enabled and Live toggles with status pills, per-trigger test-fire buttons, a live audit
+  view, and a built-in **Launch app on ACC ON** picker that writes the generic
+  `wakeLaunch` config.
 - The facade gained CRUD + reload(): saving/deleting a scenario rewrites the file and rebuilds
   the engine so handlers stay in sync. Scenario names are path-traversal-sanitized (.js basename).
 - Enable/dry-run from the UI write the same `enabled` / `live` flag files, so UI state and the
   adb-flag method agree and survive a daemon restart.
+- App-launch helper endpoints:
+  - `GET /api/settings/launcher-apps` -> installed launcher apps
+  - `GET/POST /api/settings/wake-launch` -> selected app for ACC ON
+  - `POST /api/settings/wake-launch/test` -> launch the selected app immediately
 
 ## P1 - what is implemented
 
@@ -58,6 +63,14 @@ ON fires `vehicle.wake` and ACC OFF fires `vehicle.sleep`.
 Triggers live now: `vehicle.wake`, `vehicle.sleep`, `app.activate`.
 Actions live now: `vehicle.lock/unlock/closeWindows/flash/climateOn/climateOff`; `notify`, `log`; `state.accOn`, `state.sentry`.
 
+Separately from JS scenarios, the daemon now also supports a simple built-in
+ACC-ON launcher:
+
+- config section: `wakeLaunch`
+- behavior: on a real ACC ON edge, if enabled, `byd_cam_daemon` resolves the
+  selected launcher activity and issues `am start`
+- this is navigator-agnostic; Yandex Navigator was just the first validated app
+
 ## How to run it on the car (P1, no UI yet)
 
 Scenarios are plain `.js` files the daemon loads from `/data/local/tmp/overdrive/scenarios/`.
@@ -74,6 +87,16 @@ Scenarios are plain `.js` files the daemon loads from `/data/local/tmp/overdrive
 Safe posture: with neither flag present the engine loads scenarios but fires nothing; with
 `enabled` only, it runs scenarios in dry-run (audit shows `dry-run: <action>`); add `live` to
 actually actuate. Trunk is never reachable from JS.
+
+### Live validation note (June 2026)
+
+The wake-launch helper was validated on the Seal U with:
+
+- package: `ru.yandex.yandexnavi`
+- launcher activity: `ru.yandex.yandexnavi.core.NavigatorActivity`
+
+The built-in test endpoint successfully launched Yandex Navigator and
+`dumpsys activity activities` showed it as the resumed activity.
 
 ---
 

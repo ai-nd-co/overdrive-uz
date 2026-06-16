@@ -1,5 +1,8 @@
 package com.overdrive.app.daemon;
 
+import android.content.ComponentName;
+import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -16,6 +19,7 @@ import com.overdrive.app.daemon.proxy.Safe;
 
 import java.io.File;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -77,6 +81,7 @@ public class CameraDaemon {
     
     // ==================== STATE ====================
     private static final AtomicBoolean running = new AtomicBoolean(true);
+    private static final long WAKE_APP_LAUNCH_DEBOUNCE_MS = 15_000L;
     private static Handler mainHandler;
     private static String outputDir = null; // Initialized in main()
     private static String nativeLibDir = null; // Initialized in parseArguments()
@@ -99,6 +104,7 @@ public class CameraDaemon {
     // that read the field before the constructing thread starts a worker;
     // volatile gives a hard guarantee on ARM weak-memory cores.
     private static volatile com.overdrive.app.surveillance.GpuSurveillancePipeline gpuPipeline;
+    private static volatile long lastWakeAppLaunchMs = 0L;
     // Volatile: written from ACC handlers (multiple threads), read by HTTP
     // handlers, accOnDisarmWatchdog poll thread, lock-gate watchdog, and
     // status JSON readers. Without volatile, the ARM weak-memory model lets
@@ -3261,6 +3267,13 @@ public class CameraDaemon {
         } catch (Throwable t) {
             log("automation acc-edge fire failed (non-fatal): " + t.getMessage());
         }
+        if (!accIsOff) {
+            try {
+                launchConfiguredWakeApp("acc-on");
+            } catch (Throwable t) {
+                log("wake-launch acc-edge fire failed (non-fatal): " + t.getMessage());
+            }
+        }
 
         log("ACC state changed: " + (accIsOff ? "OFF (entering sentry)" : "ON (exiting sentry)"));
         
@@ -4713,6 +4726,80 @@ public class CameraDaemon {
             } catch (Exception e) {
                 log("Error granting " + perm + ": " + e.getMessage());
             }
+        }
+    }
+
+    private static String shQuote(String s) {
+        if (s == null) return "''";
+        return "'" + s.replace("'", "'\\''") + "'";
+    }
+
+    private static String resolveWakeLaunchComponent() {
+        try {
+            org.json.JSONObject cfg = com.overdrive.app.config.UnifiedConfigManager.getWakeLaunch();
+            if (!cfg.optBoolean("enabled", false)) return null;
+            String pkg = cfg.optString("packageName", "").trim();
+            String activity = cfg.optString("activityName", "").trim();
+            if (pkg.isEmpty()) return null;
+            if (!activity.isEmpty()) {
+                return activity.contains("/") ? activity : (pkg + "/" + activity);
+            }
+            android.content.Context ctx = getAppContext();
+            if (ctx == null) return null;
+            PackageManager pm = ctx.getPackageManager();
+            Intent launch = pm.getLaunchIntentForPackage(pkg);
+            if (launch == null) return null;
+            ComponentName cn = launch.getComponent();
+            if (cn == null) return null;
+            return cn.flattenToShortString();
+        } catch (Throwable t) {
+            log("resolveWakeLaunchComponent failed: " + t.getMessage());
+            return null;
+        }
+    }
+
+    public static boolean launchConfiguredWakeApp(String reason) {
+        try {
+            org.json.JSONObject cfg = com.overdrive.app.config.UnifiedConfigManager.getWakeLaunch();
+            if (!cfg.optBoolean("enabled", false)) {
+                log("Wake-launch skipped (" + reason + "): disabled");
+                return false;
+            }
+            String component = resolveWakeLaunchComponent();
+            if (component == null || component.isEmpty()) {
+                log("Wake-launch skipped (" + reason + "): no launchable component resolved");
+                return false;
+            }
+            long now = System.currentTimeMillis();
+            if (now - lastWakeAppLaunchMs < WAKE_APP_LAUNCH_DEBOUNCE_MS) {
+                log("Wake-launch suppressed by debounce (" + reason + "): " + component);
+                return false;
+            }
+            lastWakeAppLaunchMs = now;
+            final String cmd = "am start -n " + shQuote(component) + " >/dev/null 2>&1";
+            new Thread(() -> {
+                try {
+                    Process p = Runtime.getRuntime().exec(new String[]{"sh", "-c", cmd});
+                    boolean done = p.waitFor(6, TimeUnit.SECONDS);
+                    if (!done) {
+                        p.destroy();
+                        log("Wake-launch timed out (" + reason + "): " + component);
+                        return;
+                    }
+                    int rc = p.exitValue();
+                    if (rc == 0) {
+                        log("Wake-launch started (" + reason + "): " + component);
+                    } else {
+                        log("Wake-launch failed (" + reason + ") rc=" + rc + ": " + component);
+                    }
+                } catch (Throwable t) {
+                    log("Wake-launch error (" + reason + "): " + t.getMessage());
+                }
+            }, "WakeLaunch").start();
+            return true;
+        } catch (Throwable t) {
+            log("launchConfiguredWakeApp failed: " + t.getMessage());
+            return false;
         }
     }
     

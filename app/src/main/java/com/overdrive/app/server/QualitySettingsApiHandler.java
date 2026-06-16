@@ -1,8 +1,13 @@
 package com.overdrive.app.server;
 
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+
 import com.overdrive.app.daemon.CameraDaemon;
 import com.overdrive.app.storage.StorageManager;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
@@ -10,6 +15,12 @@ import java.io.File;
 import java.io.FileReader;
 import java.io.FileWriter;
 import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 
 /**
  * Quality Settings API Handler - manages recording and streaming quality settings.
@@ -117,6 +128,22 @@ public class QualitySettingsApiHandler {
             handleAppearancePost(out, body);
             return true;
         }
+        if (path.equals("/api/settings/wake-launch") && method.equals("GET")) {
+            sendWakeLaunchSettings(out);
+            return true;
+        }
+        if (path.equals("/api/settings/wake-launch") && method.equals("POST")) {
+            handleWakeLaunchPost(out, body);
+            return true;
+        }
+        if (path.equals("/api/settings/wake-launch/test") && method.equals("POST")) {
+            handleWakeLaunchTest(out);
+            return true;
+        }
+        if (path.equals("/api/settings/launcher-apps") && method.equals("GET")) {
+            sendLauncherApps(out);
+            return true;
+        }
         // Telegram bot status — used by the surveillance settings UI to
         // grey-out the per-tier filter toggles when the bot isn\'t paired,
         // so the user understands why the toggles do nothing instead of
@@ -155,6 +182,94 @@ public class QualitySettingsApiHandler {
         // present AND owner paired). Surface as a single field so the UI
         // doesn\'t have to re-compute the same logic.
         response.put("enabled", configured && paired);
+        HttpResponse.sendJson(out, response.toString());
+    }
+
+    private static void sendWakeLaunchSettings(OutputStream out) throws Exception {
+        JSONObject cfg = com.overdrive.app.config.UnifiedConfigManager.getWakeLaunch();
+        JSONObject response = new JSONObject();
+        response.put("success", true);
+        response.put("enabled", cfg.optBoolean("enabled", false));
+        response.put("packageName", cfg.optString("packageName", ""));
+        response.put("activityName", cfg.optString("activityName", ""));
+        response.put("appLabel", cfg.optString("appLabel", ""));
+        HttpResponse.sendJson(out, response.toString());
+    }
+
+    private static void handleWakeLaunchPost(OutputStream out, String body) throws Exception {
+        try {
+            JSONObject in = new JSONObject(body == null ? "" : body);
+            JSONObject delta = new JSONObject();
+            if (in.has("enabled")) delta.put("enabled", in.optBoolean("enabled", false));
+            if (in.has("packageName")) delta.put("packageName", in.optString("packageName", "").trim());
+            if (in.has("activityName")) delta.put("activityName", in.optString("activityName", "").trim());
+            if (in.has("appLabel")) delta.put("appLabel", in.optString("appLabel", "").trim());
+
+            com.overdrive.app.config.UnifiedConfigManager.setWakeLaunch(delta);
+
+            JSONObject response = new JSONObject();
+            response.put("success", true);
+            response.put("enabled", com.overdrive.app.config.UnifiedConfigManager.getWakeLaunch().optBoolean("enabled", false));
+            HttpResponse.sendJson(out, response.toString());
+        } catch (Exception e) {
+            CameraDaemon.log("Error setting wake-launch config: " + e.getMessage());
+            HttpResponse.sendJsonError(out, e.getMessage());
+        }
+    }
+
+    private static void handleWakeLaunchTest(OutputStream out) throws Exception {
+        boolean ok = CameraDaemon.launchConfiguredWakeApp("manual-test");
+        JSONObject response = new JSONObject();
+        response.put("success", ok);
+        response.put("launched", ok);
+        HttpResponse.sendJson(out, response.toString());
+    }
+
+    private static void sendLauncherApps(OutputStream out) throws Exception {
+        JSONObject response = new JSONObject();
+        response.put("success", true);
+        JSONArray apps = new JSONArray();
+
+        android.content.Context ctx = CameraDaemon.getAppContext();
+        if (ctx == null) {
+            response.put("apps", apps);
+            response.put("error", "app context unavailable");
+            HttpResponse.sendJson(out, response.toString());
+            return;
+        }
+
+        PackageManager pm = ctx.getPackageManager();
+        Intent main = new Intent(Intent.ACTION_MAIN);
+        main.addCategory(Intent.CATEGORY_LAUNCHER);
+        List<ResolveInfo> matches = pm.queryIntentActivities(main, 0);
+
+        Map<String, JSONObject> byPackage = new LinkedHashMap<>();
+        for (ResolveInfo ri : matches) {
+            if (ri == null || ri.activityInfo == null) continue;
+            String pkg = ri.activityInfo.packageName;
+            String act = ri.activityInfo.name;
+            if (pkg == null || pkg.isEmpty() || act == null || act.isEmpty()) continue;
+            String label;
+            try {
+                CharSequence cs = ri.loadLabel(pm);
+                label = cs != null ? cs.toString() : pkg;
+            } catch (Throwable t) {
+                label = pkg;
+            }
+            JSONObject item = new JSONObject();
+            item.put("packageName", pkg);
+            item.put("activityName", act);
+            item.put("label", label);
+            if (!byPackage.containsKey(pkg)) {
+                byPackage.put(pkg, item);
+            }
+        }
+
+        List<JSONObject> rows = new ArrayList<>(byPackage.values());
+        rows.sort(Comparator.comparing(o -> o.optString("label", "").toLowerCase(Locale.ROOT)));
+        for (JSONObject row : rows) apps.put(row);
+
+        response.put("apps", apps);
         HttpResponse.sendJson(out, response.toString());
     }
 
@@ -515,6 +630,13 @@ public class QualitySettingsApiHandler {
                 proximityGuard.put("preRecordSeconds", 5);
                 proximityGuard.put("postRecordSeconds", 10);
                 config.put("proximityGuard", proximityGuard);
+
+                JSONObject wakeLaunch = new JSONObject();
+                wakeLaunch.put("enabled", false);
+                wakeLaunch.put("packageName", "");
+                wakeLaunch.put("activityName", "");
+                wakeLaunch.put("appLabel", "");
+                config.put("wakeLaunch", wakeLaunch);
                 
                 response.put("config", config);
                 response.put("lastModified", System.currentTimeMillis());
@@ -528,6 +650,12 @@ public class QualitySettingsApiHandler {
             proximityGuard.put("preRecordSeconds", 5);
             proximityGuard.put("postRecordSeconds", 10);
             config.put("proximityGuard", proximityGuard);
+            JSONObject wakeLaunch = new JSONObject();
+            wakeLaunch.put("enabled", false);
+            wakeLaunch.put("packageName", "");
+            wakeLaunch.put("activityName", "");
+            wakeLaunch.put("appLabel", "");
+            config.put("wakeLaunch", wakeLaunch);
             response.put("config", config);
         }
         
