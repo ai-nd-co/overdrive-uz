@@ -268,6 +268,114 @@ So the hidden blind-spot lane itself is no longer the always-on GPU sink.
 
 ---
 
+## 6. ACC-ON simulation caveat (June 16, 2026)
+
+When the physical car is still ACC OFF, the localhost TCP debug command:
+
+```bash
+printf '{"cmd":"setAccState","accOff":false}\n' | nc 127.0.0.1 19876
+```
+
+is useful, but only with an important limitation:
+
+> it can fire the daemon's ACC-ON side-effect chain, but it does **not**
+> override the later hardware truth probe forever.
+
+### What we reproduced live
+
+Two distinct behaviors showed up:
+
+| Case | What happened |
+|---|---|
+| plain `setAccState(accOff=false)` while `lastDispatchedAccIsOff` already remembered `ON` | `CameraDaemon.onAccStateChanged(false)` short-circuited as a duplicate, refreshed `AccMonitor`, and **did not** re-run the full recording-mode side effects |
+| forced `OFF -> ON` edge | full ACC-ON chain ran, `pipelinePurpose=FULL` came up, then ~3s later `RecordingModeManager` hardware re-sync flipped the system back to ACC OFF because the real car was still off |
+
+### The split-brain symptom
+
+This produced a very specific inconsistent state:
+
+- top-level `/status.acc = true`
+- `/status.recordingStatus.accOn = false`
+
+That means:
+
+- `AccMonitor` believed ACC was ON
+- but `RecordingModeManager` had not been reseeded yet
+
+The practical effect is that a naive one-shot ACC-ON simulation can look
+"successful" from the top-level status field while recording still does not
+activate.
+
+### Exact live proof
+
+After a plain `setAccState(accOff=false)` run:
+
+```text
+TCP received: {"cmd":"setAccState","accOff":false}
+onAccStateChanged: no-op (already ON, duplicate IPC / heartbeat)
+ACC state updated via IPC: accOn=true, sentryMode=false
+```
+
+and `/status` simultaneously showed:
+
+```json
+"acc": true,
+"recordingStatus": {
+  "accOn": false,
+  "configuredMode": "CONTINUOUS",
+  "modeActive": false
+}
+```
+
+After a forced `OFF -> ON` edge:
+
+```text
+ACC state changed: ON (exiting sentry)
+RecordingModeManager: ACC state changed: ON (mode=CONTINUOUS, wasOn=false, modeActive=false)
+...
+HW probe disagrees with AccMonitor (ipc=true, hw=false, level=0) — write-through
+RecordingModeManager: ACC state changed: OFF (mode=CONTINUOUS, wasOn=true, modeActive=false)
+```
+
+### What this means for future lag measurements
+
+If the goal is:
+
+> "measure sustained ACC-ON pressure while the real car is parked / ACC OFF"
+
+then the current debug command is only good for:
+
+- a **short transient measurement window** immediately after the forced edge
+- validating that wake-launch and other ACC-ON side effects fire
+
+It is **not** enough for a long-running fake-drive benchmark, because the
+hardware re-sync path wins.
+
+### Recommended measurement pattern
+
+Use this sequence when the real car is physically ACC OFF:
+
+```bash
+# 1. Force a clean edge
+printf '{"cmd":"setAccState","accOff":true}\n'  | nc 127.0.0.1 19876
+sleep 1
+printf '{"cmd":"setAccState","accOff":false}\n' | nc 127.0.0.1 19876
+
+# 2. Sample immediately (1-2s window)
+curl -s "http://127.0.0.1:8080/api/performance/ui-debug-window?ms=1500"
+curl -s "http://127.0.0.1:8080/status"
+```
+
+Use that to answer:
+
+- did the full ACC-ON chain run?
+- how hot did the pipeline get in the first second?
+
+Do **not** assume the system will stay in that simulated state for minutes
+unless we add a dedicated debug override in code.
+
+---
+
 ## 6. What is currently visible as the lagging cause
 
 The live runtime picture is now:
