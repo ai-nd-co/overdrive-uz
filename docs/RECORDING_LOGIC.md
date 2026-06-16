@@ -109,21 +109,26 @@ From `GpuSurveillancePipeline.startRecording` (~`:2361`) and `RecordingModeManag
 ## 7. To make it do what you want
 
 1. **Set mode = CONTINUOUS** (not DRIVE_MODE) so it records while parked with the engine on, not just while in gear.
-2. **Use `recordingEngine=GPU` for now.** The CPU cold-start fix (§5) is in repo, but a *separate* live
-   CPU runtime bug still wedges recording at `isRecording=false` / ~2.2 fps on the car (see §8). Until that
-   is fixed, GPU is the only engine that reliably records. CPU is the eventual lag fix, not a working one today.
+2. **Either engine records** (corrected 2026-06-16). CPU works (reproduced live at 16 FPS); the earlier
+   "CPU wedges at ~2.2 fps" was a storage-start stall, not an engine fault — see §8. Use `CPU` for the
+   low-lag path once the start-stall fix is on the car; `GPU` is fine meanwhile.
 3. **Set OEM Dashcam mode = smart/continuous** to record the 5th (windshield) camera as `dvr_*.mp4`.
 4. **Keep the indexer correlation fix** (§4) so surveillance-time forward DVR clips stay under Sentry instead of being hidden in Normal.
 
-## 8. Live caveat (June 16, 2026)
+## 8. Live caveat (June 16, 2026) — CORRECTED, this was a storage-start stall, not a CPU bug
 
-On the live installed build tested after reinstall:
+Originally this section reported that `CPU + CONTINUOUS + ACC ON + gear=P` stayed
+unhealthy (`isRecording=false`, FPS ≈ 2.2) while GPU recovered. **Re-investigated
+the same evening: that was a misdiagnosis.**
 
-- `GPU + CONTINUOUS + ACC ON + gear=P` could be recovered into a healthy
-  recording state (`isRecording=true`) after a same-mode reselect.
-- `CPU + CONTINUOUS + ACC ON + gear=P` remained unhealthy: the pipeline stayed
-  up, but `isRecording=false`, `modeActive=true`, and measured camera FPS
-  collapsed to about `2.2`.
+- CPU recording works — reproduced live at 16 FPS, segments rotating.
+- The `isRecording=false` / ~2.2 fps window was the daemon sampled **during a
+  ~20s synchronous `ensureRecordingsSpace` stall on the recording-start path**,
+  because recordings were pinned at ~99% of the 16 GB retention cap.
+- A GPU↔CPU switch forces a fresh recording start that re-triggers the stall, so
+  it only *looked* CPU-specific. GPU hits the same stall on a fresh near-cap
+  start.
 
-So the repo's older CPU cold-start fix is **not** the full story anymore. The
-live car still has a separate CPU-engine runtime failure path.
+Fixed in repo by decoupling cleanup from the recording loop
+(`StorageManager.requestRecordingsCleanup()` + the independent 30s ticker).
+Full writeup: `docs/2026-06-16-cpu-engine-vs-storage-start-stall.md`.

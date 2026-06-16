@@ -460,7 +460,16 @@ the car was successfully put into:
 
 So **parked recording with ACC on in `CONTINUOUS` does work** on the live car.
 
-### CPU engine failure reproduced live
+### CPU engine failure reproduced live — CORRECTED 2026-06-16: this is a storage-start stall, not a CPU bug
+
+> **Update (2026-06-16 evening):** the state below was re-investigated and is NOT
+> a CPU-engine fault. CPU recording works (reproduced live at 16 FPS). The
+> `isRecording=false` / ~2.2 fps window is the daemon sampled during a ~20s
+> synchronous `ensureRecordingsSpace` stall on the recording-start path
+> (recordings near the 16 GB retention cap). The GPU↔CPU switch forces a fresh
+> start that re-triggers it. Fixed in repo by decoupling cleanup from the start
+> path. See `docs/2026-06-16-cpu-engine-vs-storage-start-stall.md`. The original
+> observations are kept below for the record.
 
 Switching to:
 
@@ -550,13 +559,13 @@ bad CPU path.
 
 If the immediate goal is reliable use on the car:
 
-- use `recordingEngine = GPU`
+- either engine records; use `CPU` for the low-lag path (corrected 2026-06-16 —
+  CPU is not broken, see §7)
 - use `mode = CONTINUOUS` if you want recording while parked with ACC still on
-- after changing engine or mode, verify with `/status`
-- if it does not start, try a same-mode reselect once before escalating
-
-Do **not** trust the current `CPU` mode on the live car until the remaining
-runtime bug is fixed and revalidated.
+- after changing engine or mode, **wait ~25s** before judging: a fresh start /
+  engine switch can sit in the storage-start stall (`isRecording=false`) for
+  ~20s on a build without the decoupling fix, then recovers
+- verify with `/status`; if it still hasn't started, try a same-mode reselect
 
 ---
 
@@ -564,13 +573,19 @@ runtime bug is fixed and revalidated.
 
 After this live session, the next fixes to pursue are:
 
-1. **CPU runtime reinit / engine-switch bug**
-   - GPU → CPU transition still fails live even though the old cold-start fix is
-     already in the repo.
+1. ~~**CPU runtime reinit / engine-switch bug**~~ — **DONE / corrected
+   2026-06-16.** This was the storage-start stall, not a CPU bug. Fixed in repo
+   by decoupling cleanup from the recording-start path
+   (`StorageManager.requestRecordingsCleanup()`); needs deploy + live revalidation.
+   See `docs/2026-06-16-cpu-engine-vs-storage-start-stall.md`.
 2. **Mode/state synchronization hardening**
    - especially around `NONE`, `CONTINUOUS`, and recovery reselect.
 3. **Deploy the dynamic watchdog-path fix**
-   - `ae312b7` must be in the next installed build.
+   - `ae312b7` (and `7c0e78c` — the watchdog still ran the literal `$(pm path)`
+     on the live build) must be in the next installed build.
+4. **Decouple the surveillance/proximity start paths too** (same anti-pattern:
+   `SurveillanceEngineGpu` / `ProximityRecordingHandler` still reserve space
+   synchronously on their start paths).
 
 ---
 

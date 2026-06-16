@@ -3210,6 +3210,29 @@ public class StorageManager {
     }
 
     /**
+     * Non-blocking request to bring the recordings dir back under its retention
+     * cap. Only <em>flags</em> the dir for the independent periodic cleanup
+     * ticker ({@link #startPeriodicCleanup()}, 30s cadence, encoder-write
+     * aware) to drain on its own schedule; it does NOT run any cleanup inline.
+     *
+     * <p>Use this from latency-sensitive paths — notably the recorder's
+     * start path — so retention housekeeping is fully decoupled from the
+     * recording loop and never blocks it. The old synchronous
+     * {@code ensureRecordingsSpace(100MB)} pre-flight could stall recording
+     * start for 20s+ when the dir sat near the cap, which surfaced as
+     * "recording wedged / isRecording=false / fps collapsed" right after a
+     * fresh start or an engine switch. Retention is a soft cap (typically far
+     * below physical free space); the periodic ticker's hard-overlimit /
+     * low-disk escape still guarantees the writer never hits ENOSPC.
+     *
+     * <p>O(1) and thread-safe ({@code deferredCleanupDirs} is a concurrent
+     * set), so it is safe to call from the recorder thread.
+     */
+    public void requestRecordingsCleanup() {
+        deferredCleanupDirs.add(DEFERRED_RECORDINGS);
+    }
+
+    /**
      * Variant that takes an explicit {@code activeDir} so the caller can
      * snapshot it once and pass through. Without this, two volatile reads
      * of {@code recordingsDir} (one in the caller for filename construction,

@@ -1183,27 +1183,25 @@ public class GpuMosaicRecorder {
                 targetDir.mkdirs();
             }
 
-            // Reserve ~100MB for new recording. Time it explicitly — a slow
-            // call here means the storage cleanup lock is contended (boot
-            // reap walking a large external volume, periodic cleanup running
-            // a deletion burst, etc.) and the user's recording is being held
-            // up by housekeeping.
+            // Retention housekeeping is fully decoupled from the recording
+            // loop: the recorder NEVER runs a cleanup pass inline on the start
+            // path. We only flag the recordings dir so the independent periodic
+            // cleanup ticker (StorageManager.startPeriodicCleanup, 30s cadence,
+            // encoder-write aware, with a hard-overlimit / low-disk escape)
+            // drains it on its own schedule.
             //
-            // Pass `targetDir` explicitly so the pre-flight reserve operates
-            // on the SAME directory we're about to write into. Without this,
-            // a concurrent storage-type switch (HTTP setRecordingsStorageType)
-            // could swap recordingsDir between our targetDir read above and
-            // ensureRecordingsSpace's internal re-read, leaving the reserve
-            // pointed at the new volume while the file lands on the old.
-            long reserveStartNs = System.nanoTime();
-            storageManager.ensureRecordingsSpace(100 * 1024 * 1024, targetDir);
-            long reserveMs = (System.nanoTime() - reserveStartNs) / 1_000_000L;
-            if (reserveMs > 1_000) {
-                logger.warn("Recorder pre-flight ensureRecordingsSpace took " + reserveMs
-                    + "ms — storage cleanup is starving the recording start path");
-            } else if (reserveMs > 100) {
-                logger.info("Recorder pre-flight ensureRecordingsSpace: " + reserveMs + "ms");
-            }
+            // This replaces the old synchronous ensureRecordingsSpace(100MB)
+            // pre-flight, which blocked the start path for 20s+ when the dir
+            // sat near its (soft) retention cap — recordings hover at ~99% of
+            // the cap during continuous recording while there is still ample
+            // physical free space. That stall left `recording` false past the
+            // mode manager's wedge window, so a fresh start (or an engine
+            // switch that forces a reinit) looked like "recording wedged /
+            // isRecording=false / fps collapsed" until cleanup finished.
+            // Physical-space safety is owned separately by the SD-card
+            // watchdog and the ticker's low-disk escape, so dropping the inline
+            // reserve cannot make the writer hit ENOSPC.
+            storageManager.requestRecordingsCleanup();
 
             // Generate filename with timestamp
             String timestamp = new java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)

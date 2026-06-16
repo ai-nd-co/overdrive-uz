@@ -122,12 +122,17 @@ A `codex-subagent` audit was requested. **Codex hung** in a runaway loop (~2 h o
    the CPU cold-start fix, the sentry DVR bucketing fix, and the update-path
    stability fix; each still needs confirmation on the target car build after
    deployment.
-5. **A distinct live CPU runtime bug still exists on the car.** On the
-   installed June 16, 2026 build, GPU recording could be recovered and run in
-   `CONTINUOUS` while parked in `P`, but switching to `CPU` consistently left
-   `pipelineRunning=true` and `modeActive=true` with `isRecording=false` and
-   `cameraFpsActual ≈ 2.2`. That is separate from the old cold-start ordering
-   bug and is still under investigation.
+5. **~~A distinct live CPU runtime bug still exists on the car.~~ CORRECTED
+   2026-06-16 — this was NOT a CPU bug.** The symptom (`isRecording=false`,
+   `cameraFpsActual ≈ 2.2` after switching to `CPU`) was the daemon sampled
+   during a ~20s synchronous storage-cleanup stall on the recording-start path
+   (recordings pinned near the 16 GB retention cap). CPU recording itself works
+   — reproduced live at 16 FPS with segments rotating. The GPU↔CPU switch
+   forces a fresh start that re-triggers the stall, which is why it looked
+   CPU-specific; it also affects GPU on a fresh near-cap start. Fixed in repo by
+   decoupling cleanup from the start path
+   (`StorageManager.requestRecordingsCleanup()`). Full writeup:
+   `docs/2026-06-16-cpu-engine-vs-storage-start-stall.md`.
 
 ## 10. Configuration & backups
 
