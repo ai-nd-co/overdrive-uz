@@ -3726,7 +3726,8 @@ public class GpuSurveillancePipeline {
 
     private String resolveAutoBsCorner(String baseCorner, int mode) {
         String row = (baseCorner != null && baseCorner.startsWith("b")) ? "b" : "t";
-        String col = (mode == 7) ? "l" : "r";
+        boolean od = bsOdAvailable || com.overdrive.app.daemon.CameraDaemon.isOdNativeLoaded();
+        String col = BlindSpotModeLogic.isLeftSideView(mode, od) ? "l" : "r";
         return row + col;
     }
 
@@ -3828,7 +3829,10 @@ public class GpuSurveillancePipeline {
         } finally {
             bsLifecycleLock.unlock();
         }
-        if (!bsReverseGeometryActive && "auto".equals(bsPositionMode) && (mode == 7 || mode == 8)) {
+        boolean od = bsOdAvailable || com.overdrive.app.daemon.CameraDaemon.isOdNativeLoaded();
+        if (!bsReverseGeometryActive && "auto".equals(bsPositionMode)
+                && (BlindSpotModeLogic.isLeftSideView(mode, od)
+                    || BlindSpotModeLogic.isRightSideView(mode, od))) {
             resolveBsGeometry(false);
             if (bsLayerVisible && bsLayer != null) {
                 int[] g = bsGeomRect;

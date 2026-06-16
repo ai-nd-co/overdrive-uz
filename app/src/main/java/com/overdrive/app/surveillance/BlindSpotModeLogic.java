@@ -24,6 +24,16 @@ public final class BlindSpotModeLogic {
         return mode;
     }
 
+    public static boolean isLeftSideView(int mode, boolean odAvailable) {
+        int resolved = resolveSupportedViewMode(mode, odAvailable);
+        return resolved == 4 || resolved == 11;
+    }
+
+    public static boolean isRightSideView(int mode, boolean odAvailable) {
+        int resolved = resolveSupportedViewMode(mode, odAvailable);
+        return resolved == 2 || resolved == 12;
+    }
+
     /**
      * Reverse auto mode:
      * - NaN / near-center steering -> rear

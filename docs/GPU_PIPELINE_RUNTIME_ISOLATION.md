@@ -27,6 +27,28 @@ So the observations in this document are still useful, but the intended runtime
 shape has changed: blind-spot should no longer need to imply a full recorder
 pipeline by design.
 
+### Live validation update (2026-06-16, Seal U)
+
+The new blind-spot path was validated on the live car after deployment:
+
+- from `recording.mode=NONE` + `stopall`, `POST /api/bs/enable` now cold-started
+  into:
+  - `pipelinePurpose=BLINDSPOT_ONLY`
+  - `fullPipelineReady=false`
+  - `recorderRenderActive=false`
+- with the lane armed but hidden, GPU stayed at the low floor:
+  - GPU clock `320 MHz`
+  - `/api/performance.gpu.source = "frequency-ratio"`
+- a real fallback bug was found and fixed during validation:
+  - on this car `odAvailable=false`
+  - stitched views `7/8` fall back to plain side views `4/2`
+  - auto-position originally only reacted to `7/8`
+  - it now follows the semantic side correctly even on the `4/2` fallback
+- auto-position was then re-validated live:
+  - left/debug side -> `x=24`
+  - right/debug side -> `x=1032`
+  - row stayed top (`y=24`)
+
 ---
 
 ## 1. The debugging rule that mattered most
