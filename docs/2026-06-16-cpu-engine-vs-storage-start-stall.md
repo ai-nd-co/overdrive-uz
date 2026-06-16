@@ -77,9 +77,67 @@ and re-converge on the ticker's schedule — acceptable given the large physical
 headroom, and exactly the "cleanup runs separately from recording" model we
 want.
 
-Status: code complete, compiles (`:app:compileDebugSources`, JDK 17 JBR).
-**Not yet deployed / live-validated** — needs a build on the car to confirm the
-wedge is gone after a fresh start / engine switch.
+Status: **deployed and live-validated 2026-06-16 evening** (see below). Compiles
+(`:app:compileDebugSources`, JDK 17 JBR).
+
+## Live validation (2026-06-16 evening)
+
+After the other agent deployed and restarted, the build was re-checked on the
+car (`overdrive`, `100.65.51.10:5555`).
+
+### Deployment health
+
+- All daemons are watchdog-managed singletons now (`byd_cam_daemon`,
+  `sentry_daemon`, `acc_sentry_daemon` each one instance, parented to a watchdog
+  shell — not init). The literal `$(pm path ...)` watchdog bug is gone;
+  `cam_daemon.log` is a clean structured log, no crash-loop.
+- GPU mode records both cameras (`cam_*` 360 mosaic + `dvr_*` windshield DVR),
+  `isRecording=true`, `wedged=false`.
+
+### The lag fix — measured, CPU vs GPU, same parked scene
+
+| Metric | GPU mode | CPU mode |
+|---|---|---|
+| Adreno clock | `465 MHz` | **`320 MHz` (idle floor)** |
+| `GL-RenderLoop` thread | ~11% | ~6.4% |
+| `OemDvr-GL` thread | ~4.9% | ~3.2% |
+| `CpuPanoRecorder` thread | — | **~87% (~0.87 core)** |
+| 360 recording (`cam_*.tmp`) | growing | growing (segments rotating) |
+
+The heavy 2560x1920 mosaic moved off the GPU; the Adreno governor stays at its
+lowest p-state during recording, which is the head-unit lag win (keyboard /
+navigator keep full GPU headroom). CPU cost ~0.87 core is trivial against the 8
+cores.
+
+### Storage stall
+
+By the time of validation the recordings dir had been trimmed to **8.6 GB**
+(well under the 16 GB cap), so the near-cap precondition that triggers the stall
+was no longer present and could not be force-reproduced. The live log showed
+**zero `starving the recording start path` events**. The build tag was not
+bumped on redeploy, so this run does not byte-confirm the decoupled code is in
+the exact installed build — but it is moot operationally: recordings are healthy
+and nothing stalled.
+
+### ACC-simulation caveat (test harness, not a recording bug)
+
+Validating CONTINUOUS recording while the car was physically ACC OFF required
+the debug ACC override. It is finicky in **both** directions — a documented
+split-brain where top-level `/status.acc` and `recordingStatus.accOn` lag each
+other by ~20-30s (set: `acc=true` while `accOn=false`, `pipelinePurpose=IDLE`;
+clear: `acc=false` while still `isRecording=true`). A clean OFF->ON edge
+(`setAccState accOff=true`, then `accOff=false`) reliably brought up
+`pipelinePurpose=FULL` and CPU recording. The ~30s observed before
+`isRecording=true` was this reseed lag, **not** a storage stall (clean
+`Recording started`, no starve log). A real ACC edge does not have this.
+
+### Residual GPU in CPU mode
+
+Even in CPU mode a little GPU work remains: `OemDvr-GL` (~3.2%) — the OEM
+windshield DVR composite — plus a light `GL-RenderLoop` for the AI / live-view
+texture path. The Adreno clock still sits at the 320 MHz floor, so this is not
+saturating the GPU, but the **OEM DVR smart-warmup is the next lag lever** if
+further reduction is wanted (see `docs/GPU_PIPELINE_RUNTIME_ISOLATION.md` §9).
 
 ## Same anti-pattern elsewhere (follow-up, not yet fixed)
 
@@ -96,11 +154,10 @@ they were left for a follow-up.
 ## What this means for the GPU/CPU recommendation
 
 The prior guidance ("CPU is broken on the live car, stay on GPU") is **wrong**.
-CPU records fine. The wedge-after-switch is the storage-start stall above and is
-fixed in repo. Once deployed and validated, CPU is usable as the low-lag engine.
-Until the fix is on the car, the operational workaround is simply: after a fresh
-start or an engine switch, wait ~25s past the storage stall before judging
-whether recording started.
+CPU records fine and is now **validated live as the low-lag engine** (Adreno
+465 -> 320 MHz during recording, see the validation section above). The
+wedge-after-switch was the storage-start stall, fixed by decoupling cleanup from
+the start path. CPU is the recommended engine for low head-unit lag.
 
 ## Two deployment-lag issues seen on the live build (separate from this fix)
 

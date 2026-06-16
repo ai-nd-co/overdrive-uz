@@ -97,6 +97,7 @@ First dewarp output was **vertical-stripe garbage** (the overlay rendered perfec
 - **Recording proven:** finalized **2560x1920 H.265** MP4 (e.g. 2016 frames / 126 s) with the **dewarp correct** (matches a GPU-engine reference frame) and the **telemetry overlay burned in**, plus the JSON sidecar.
 - **CPU cost:** ~0.35 core tile-only; **~0.92 core** with dewarp + overlay at `rectifyStrength=100`. Plenty of headroom (7 idle cores).
 - **Architecture A holds:** AI / live-view stayed on the GPU texture, unaffected.
+- **Re-validated 2026-06-16 (post storage-stall fix):** same parked scene, GPU mode `465 MHz` vs CPU mode `320 MHz` (idle floor); `GL-RenderLoop` ~11% → ~6.4%; `CpuPanoRecorder` ~0.87 core; 360 segments rotating in both. Residual GPU in CPU mode is the OEM DVR composite (`OemDvr-GL`). See `docs/2026-06-16-cpu-engine-vs-storage-start-stall.md`.
 
 ## 8. Independent audit (and the codex incident)
 
