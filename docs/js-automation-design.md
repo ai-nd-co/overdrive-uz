@@ -98,6 +98,18 @@ The wake-launch helper was validated on the Seal U with:
 The built-in test endpoint successfully launched Yandex Navigator and
 `dumpsys activity activities` showed it as the resumed activity.
 
+The real ACC-ON path was also exercised on the live daemon via the existing
+localhost TCP command server:
+
+```bash
+printf '{"cmd":"setAccState","accOff":false}\n' | nc 127.0.0.1 19876
+```
+
+That produced:
+
+- daemon log: `Wake-launch started (acc-on): ru.yandex.yandexnavi/ru.yandex.yandexnavi.core.NavigatorActivity`
+- foreground task / resumed activity: Yandex Navigator
+
 ---
 
 ## Original design
