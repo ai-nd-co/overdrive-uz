@@ -656,9 +656,144 @@ Interpretation:
 - the single-flight guard now prevents same-category over-limit protection from
   piling up duplicate work
 
+### Post-convergence daemon behavior
+
+After convergence, a **fresh daemon relaunch** gave a much cleaner profile.
+
+#### Clean synthetic idle
+
+With:
+
+- simulated `ACC ON`
+- `recording.mode = NONE`
+- `pipelinePurpose = IDLE`
+- `isRecording = false`
+
+the 5-second thread delta was:
+
+| Thread | CPU delta over 5s |
+|---|---:|
+| `labels_h2.mv.db` | `13 ticks` |
+| `rdings_h2.mv.db` | `13 ticks` |
+| `ve_soc_h2.mv.db` | `7 ticks` |
+| `HeapTaskDaemon` | `7 ticks` |
+| `GearPoll` | `5 ticks` |
+| `BydDataPoll` | `3 ticks` |
+
+`StorageCleanupAsync` was no longer the dominant consumer in this clean idle
+shape. That means the earlier huge idle numbers were mostly the daemon chewing
+through the over-limit backlog, not a permanently hot background design.
+
+#### Simulated ACC ON + CONTINUOUS after cleanup
+
+With storage already converged, the hot profile shifted back to the expected
+camera/recorder stack:
+
+| Thread | Typical CPU delta over 5s |
+|---|---:|
+| `GL-RenderLoop` | `127-161 ticks` |
+| `OemDvr-GL` | `51-80 ticks` |
+| `GpuEncoderDrain` | `31-34 ticks` |
+| `MediaCodec_loop` | `21-23 ticks` |
+| `StorageCleanup` | `~8 ticks` on a non-tick window |
+
+This is the key refinement:
+
+> once storage is under control, the remaining hot path during simulated
+> driving is again the **GPU recording pipeline**, not cleanup.
+
+#### Remaining cleanup nuance
+
+Even after convergence, the periodic ticker still logs:
+
+```text
+Periodic cleanup: recordings at 15,9 GB/16,0 GB
+```
+
+roughly every 30 seconds because the recordings dir is still above the 90%
+early-warning threshold. That means:
+
+- cleanup is no longer runaway
+- but it still performs periodic scans near the cap
+
+The single-flight guard prevents duplicate same-category scans from piling up,
+but the 90% threshold itself can still create small recurring bursts until
+usage drifts lower.
+
 ---
 
-## 6. What is currently visible as the lagging cause
+## 9. OEM DVR warmup remains a major ACC-ON cost
+
+After the storage issue was fixed, we ran a cleaner A/B on the live car with
+simulated ACC ON:
+
+| Scenario | Key threads over 5s |
+|---|---|
+| OEM config `recordingMode=smart` | `GL-RenderLoop 137`, `OemDvr-GL 54`, `GpuEncoderDrain 32/31`, `MediaCodec_loop 23/22` |
+| OEM recording disabled | `GL-RenderLoop` disappeared from the top sample, `OemDvr-GL` disappeared, only light DB / binder / poll threads remained |
+
+### Why that happens
+
+In `OemDashcamApiHandler`, the current `smart` policy effectively keeps the OEM
+pipeline warm whenever:
+
+- `recordingMode = smart`
+- `accOn = true`
+
+even if the pano path is not actively writing a clip yet.
+
+That means the current behavior is closer to:
+
+> "keep OEM DVR warm for all ACC ON time"
+
+than:
+
+> "follow actual pano recording and active OEM viewing"
+
+This is now the strongest likely **next optimization lever** once the daemon
+startup issue is out of the way.
+
+---
+
+## 10. Daemon reliability findings that matter for lag work
+
+Late in the same session we hit a user-visible daemon failure while the tablet
+felt laggy:
+
+- app showed one daemon down
+- `acc_sentry_daemon` watchdog was crash-looping
+
+The exported log proved the generated watchdog script had a literal:
+
+```text
+'$(pm path com.overdrive.app ...)'
+```
+
+instead of a real shell command substitution. That made the watchdog believe
+the APK path was permanently missing.
+
+Fix now in repo:
+
+- `7c0e78c` `fix(daemons): restore watchdog apk path resolution`
+
+We also audited duplicate-daemon prevention and hardened the weak spots:
+
+- `SentryDaemon` now has a real file-lock singleton
+- `DaemonLauncher` now has single-flight launch guards for:
+  - `SentryDaemon`
+  - `TelegramBotDaemon`
+
+Fix now in repo:
+
+- `a5a27ac` `fix(daemons): harden singleton launch guards`
+
+This matters for performance work because a duplicate-daemon state can make the
+tablet look "mysteriously" hot even when the GPU pipeline findings are
+otherwise correct.
+
+---
+
+## 11. What is currently visible as the lagging cause
 
 The live runtime picture is now:
 
@@ -674,7 +809,7 @@ So the currently visible lagging cause is:
 
 ---
 
-## 7. Caveat about the GPU number itself
+## 12. Caveat about the GPU number itself
 
 The GPU number shown in `/api/performance` is still often:
 
@@ -699,7 +834,7 @@ is strong enough to identify the expensive runtime transition.
 
 ---
 
-## 8. Practical next step
+## 13. Practical next step
 
 The next bug to chase is no longer "which daemon exists?" but:
 
@@ -707,3 +842,8 @@ The next bug to chase is no longer "which daemon exists?" but:
 > pipeline to be off?**
 
 That is now the highest-value lag investigation target.
+
+For the broader chronology of this session, including wake-launch, ACC override,
+storage retention convergence, and daemon hardening, see:
+
+- `docs/2026-06-16-seal-u-runtime-investigation-report.md`

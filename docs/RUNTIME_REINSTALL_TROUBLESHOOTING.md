@@ -213,6 +213,41 @@ and derive the current native lib dir from that at launch time.
 This fix needs to be deployed to the car in a fresh build to fully remove the
 reinstall-path fragility.
 
+### June 16 follow-up: `acc_sentry` watchdog literal-substitution failure
+
+We later hit a second real watchdog-path bug on the live car. The exported
+`acc_sentry` log showed:
+
+```text
+APK path unavailable (resolved='$(pm path com.overdrive.app 2>/dev/null | head -n 1 | sed 's/^package://')') — retrying in 5s...
+```
+
+That proves the generated watchdog script contained a **literal**
+`$(pm path ...)` instead of a real command substitution.
+
+Root cause:
+
+- the watchdog script templates in `DaemonLauncher.kt` emitted:
+  - `APK_PATH="\$(pm path ...)"`
+  instead of:
+  - `APK_PATH="$(pm path ...)"`
+
+Affected templates:
+
+- `start_acc_sentry.sh`
+- `start_telegram.sh`
+- `start_cam_daemon.sh`
+
+Fix now in repo:
+
+- `7c0e78c` `fix(daemons): restore watchdog apk path resolution`
+
+So after reinstall, the current intended watchdog behavior is:
+
+- resolve the package path dynamically
+- survive `/data/app/com.overdrive.app-...` changes
+- and not wedge forever on a literal `$(pm path ...)`
+
 ### Another live install nuance
 
 On the flaky remote link, `adb install -r` can fail with a transport-corrupted
@@ -536,3 +571,44 @@ After this live session, the next fixes to pursue are:
    - especially around `NONE`, `CONTINUOUS`, and recovery reselect.
 3. **Deploy the dynamic watchdog-path fix**
    - `ae312b7` must be in the next installed build.
+
+---
+
+## 11. Daemon duplicate-prevention follow-up
+
+This same reconnect/reinstall cycle also exposed why duplicate-daemon hardening
+matters on this tablet.
+
+### What was already strong
+
+These daemons already had a robust singleton model:
+
+- `byd_cam_daemon`
+- `acc_sentry_daemon`
+
+Both already used:
+
+- watchdog cleanup
+- file-lock singleton protection
+
+### What was weaker
+
+- `SentryDaemon` only used runtime/socket-style "already running" checks
+- `TelegramBotDaemon` had a daemon-side lock, but the launcher still had a
+  launch-race window
+
+### Fix now in repo
+
+- `a5a27ac` `fix(daemons): harden singleton launch guards`
+
+What it changed:
+
+- `SentryDaemon` now uses `/data/local/tmp/sentry_daemon.lock`
+- `DaemonLauncher` now has single-flight launch guards for:
+  - `SentryDaemon`
+  - `TelegramBotDaemon`
+
+Practical meaning:
+
+> on future reconnect / health-check / boot races, duplicate app-side daemon
+> instances should be structurally prevented instead of merely being unlikely
