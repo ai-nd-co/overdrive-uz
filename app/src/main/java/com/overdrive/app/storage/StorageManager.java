@@ -2826,6 +2826,7 @@ public class StorageManager {
 
     private int getFileCountAcross(String category, List<File> dirs, String namePrefix) {
         String primaryExt = primaryExtensionForCategory(category);
+        String[] auxPrefixes = auxiliaryPrefixesForCategory(category);
         int total = 0;
         Set<String> seen = new HashSet<>();
         for (File dir : dirs) {
@@ -2838,7 +2839,8 @@ public class StorageManager {
             for (File f : files) {
                 if (!f.isFile()) continue;
                 String name = f.getName();
-                if (namePrefix != null && !name.startsWith(namePrefix)) continue;
+                if (namePrefix != null
+                        && !nameMatchesCategoryPrefix(name, namePrefix, auxPrefixes)) continue;
                 if (seen.add(name)) {
                     total++;
                 }
@@ -3367,7 +3369,8 @@ public class StorageManager {
             for (File f : files) {
                 if (!f.isFile()) continue;
                 String name = f.getName();
-                if (namePrefix != null && !name.startsWith(namePrefix)) continue;
+                if (namePrefix != null
+                        && !nameMatchesCategoryPrefix(name, namePrefix, auxPrefixes)) continue;
                 if (!seenNames.add(name)) continue;
                 allFiles.add(f);
                 currentSize += f.length();
