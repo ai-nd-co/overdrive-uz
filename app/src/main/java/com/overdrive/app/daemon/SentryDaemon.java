@@ -57,6 +57,12 @@ public class SentryDaemon {
     // ACC Lock - COMMENTED OUT (using whitelistAppPackageOld instead)
     // private static Object accLockObject = null;
     private static Context appContext = null;
+
+    // Singleton lock - mirrors CameraDaemon / AccSentryDaemon so duplicate
+    // launch races from boot + health-check + UI cannot stack extra daemons.
+    private static final String LOCK_FILE = "/data/local/tmp/sentry_daemon.lock";
+    private static java.io.RandomAccessFile lockFileHandle;
+    private static java.nio.channels.FileLock fileLock;
     
     public static void main(String[] args) {
         int myUid = android.os.Process.myUid();
@@ -73,8 +79,10 @@ public class SentryDaemon {
             : PATH_DATA_LOCAL_TMP();
         logger = DaemonLogger.getInstance(TAG, logDir);
         
-        // CRITICAL: Check if another instance is already running BEFORE doing anything else
-        if (isDaemonRunning()) {
+        // CRITICAL: Acquire singleton lock first so concurrent launchers can't
+        // both race past the control-socket probe before startControlSocket()
+        // binds. This is the same guard model used by the other heavy daemons.
+        if (!acquireSingletonLock()) {
             log("ERROR: Another SentryDaemon instance is already running. Exiting.");
             System.exit(1);
             return;
@@ -780,6 +788,50 @@ public class SentryDaemon {
             // Ignore
         }
     }
+
+    private static boolean acquireSingletonLock() {
+        try {
+            java.io.File lockFileObj = new java.io.File(LOCK_FILE);
+            lockFileHandle = new java.io.RandomAccessFile(lockFileObj, "rw");
+            java.nio.channels.FileChannel channel = lockFileHandle.getChannel();
+
+            fileLock = channel.tryLock();
+            if (fileLock == null) {
+                try { lockFileHandle.close(); } catch (Exception ignored) {}
+                return false;
+            }
+
+            lockFileHandle.setLength(0);
+            lockFileHandle.writeBytes(String.valueOf(android.os.Process.myPid()));
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                releaseSingletonLock();
+            }, "SentryDaemonLockCleanup"));
+            log("Acquired singleton lock (PID: " + android.os.Process.myPid() + ")");
+            return true;
+        } catch (java.nio.channels.OverlappingFileLockException e) {
+            log("Singleton lock already held by this process");
+            return false;
+        } catch (Exception e) {
+            log("Failed to acquire singleton lock: " + e.getMessage());
+            return false;
+        }
+    }
+
+    private static void releaseSingletonLock() {
+        try {
+            if (fileLock != null) {
+                fileLock.release();
+                fileLock = null;
+            }
+            if (lockFileHandle != null) {
+                lockFileHandle.close();
+                lockFileHandle = null;
+            }
+            new java.io.File(LOCK_FILE).delete();
+        } catch (Exception e) {
+            log("Error releasing singleton lock: " + e.getMessage());
+        }
+    }
     
     /**
      * Clean shutdown - release resources and exit.
@@ -812,6 +864,9 @@ public class SentryDaemon {
         
         // Delete PID file
         deletePidFile();
+
+        // Release singleton lock
+        releaseSingletonLock();
         
         log("Goodbye!");
         System.exit(0);

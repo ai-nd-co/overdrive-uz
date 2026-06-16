@@ -70,6 +70,10 @@ class DaemonLauncher(
         private var accSentryLaunchInProgress = false
         @Volatile
         private var cameraLaunchInProgress = false
+        @Volatile
+        private var sentryLaunchInProgress = false
+        @Volatile
+        private var telegramLaunchInProgress = false
 
         /**
          * Build a shell snippet that ps+greps for [pattern], filters out the
@@ -477,6 +481,34 @@ class DaemonLauncher(
         fun onLaunched()
         fun onError(error: String)
     }
+
+    private fun wrapLaunchCallback(
+        callback: LaunchCallback,
+        onFinish: () -> Unit
+    ): LaunchCallback {
+        var finished = false
+
+        fun finishOnce() {
+            if (!finished) {
+                finished = true
+                onFinish()
+            }
+        }
+
+        return object : LaunchCallback {
+            override fun onLog(message: String) = callback.onLog(message)
+
+            override fun onLaunched() {
+                finishOnce()
+                callback.onLaunched()
+            }
+
+            override fun onError(error: String) {
+                finishOnce()
+                callback.onError(error)
+            }
+        }
+    }
     
     /**
      * Get JVM proxy arguments from system settings.
@@ -728,8 +760,17 @@ class DaemonLauncher(
      * Monitors ACC state and manages recording/location services.
      */
     fun launchSentryDaemon(callback: LaunchCallback) {
+        if (sentryLaunchInProgress) {
+            logManager.info(TAG, "SentryDaemon launch already in progress, skipping")
+            callback.onLog("Launch already in progress")
+            callback.onLaunched()
+            return
+        }
+        sentryLaunchInProgress = true
+        val guardedCallback = wrapLaunchCallback(callback) { sentryLaunchInProgress = false }
+
         logManager.info(TAG, "Launching SentryDaemon...")
-        callback.onLog("Launching SentryDaemon...")
+        guardedCallback.onLog("Launching SentryDaemon...")
         
         // Use word boundary to avoid matching acc_sentry_daemon
         adbShellExecutor.execute(
@@ -738,15 +779,15 @@ class DaemonLauncher(
                 override fun onSuccess(output: String) {
                     if (output.trim().isNotEmpty()) {
                         logManager.info(TAG, "SentryDaemon already running: ${output.trim()}")
-                        callback.onLog("SentryDaemon already running")
-                        callback.onLaunched()
+                        guardedCallback.onLog("SentryDaemon already running")
+                        guardedCallback.onLaunched()
                         return
                     }
-                    launchSentryDaemonInternal(callback)
+                    launchSentryDaemonInternal(guardedCallback)
                 }
                 
                 override fun onError(error: String) {
-                    launchSentryDaemonInternal(callback)
+                    launchSentryDaemonInternal(guardedCallback)
                 }
             }
         )
@@ -1265,8 +1306,17 @@ class DaemonLauncher(
      * Handles Telegram bot polling and notifications.
      */
     fun launchTelegramDaemon(callback: LaunchCallback) {
+        if (telegramLaunchInProgress) {
+            logManager.info(TAG, "TelegramBotDaemon launch already in progress, skipping")
+            callback.onLog("Launch already in progress")
+            callback.onLaunched()
+            return
+        }
+        telegramLaunchInProgress = true
+        val guardedCallback = wrapLaunchCallback(callback) { telegramLaunchInProgress = false }
+
         logManager.info(TAG, "Launching TelegramBotDaemon...")
-        callback.onLog("Launching TelegramBotDaemon...")
+        guardedCallback.onLog("Launching TelegramBotDaemon...")
         
         // Check if already running
         adbShellExecutor.execute(
@@ -1275,15 +1325,15 @@ class DaemonLauncher(
                 override fun onSuccess(output: String) {
                     if (output.trim().isNotEmpty()) {
                         logManager.info(TAG, "TelegramBotDaemon already running: ${output.trim()}")
-                        callback.onLog("TelegramBotDaemon already running")
-                        callback.onLaunched()
+                        guardedCallback.onLog("TelegramBotDaemon already running")
+                        guardedCallback.onLaunched()
                         return
                     }
-                    launchTelegramDaemonInternal(callback)
+                    launchTelegramDaemonInternal(guardedCallback)
                 }
                 
                 override fun onError(error: String) {
-                    launchTelegramDaemonInternal(callback)
+                    launchTelegramDaemonInternal(guardedCallback)
                 }
             }
         )
