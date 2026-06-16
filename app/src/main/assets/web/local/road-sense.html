@@ -343,6 +343,15 @@
                                 <input type="range" class="slider" id="bsSize" min="20" max="80" step="5" value="40" oninput="RoadSenseSettings.bsSetSize(this.value)">
                             </div></div>
                         </div>
+                        <div class="setting-row"><div class="setting-info">
+                            <div class="setting-name" data-i18n="road_sense.bs_position_mode">Position mode</div>
+                            <div class="setting-desc" data-i18n="road_sense.bs_position_mode_desc">Manual keeps the saved corner. Auto follows the indicator side while keeping the current top or bottom row.</div>
+                        </div>
+                            <div class="setting-control" style="display:flex;flex-wrap:wrap;">
+                                <button class="btn btn-secondary" id="bsPositionManual" style="margin:0 8px 8px 0;" onclick="RoadSenseSettings.bsSetPositionMode('manual')" data-i18n="road_sense.bs_position_manual">Manual</button>
+                                <button class="btn btn-secondary" id="bsPositionAuto" style="margin:0 0 8px 0;" onclick="RoadSenseSettings.bsSetPositionMode('auto')" data-i18n="road_sense.bs_position_auto">Auto</button>
+                            </div>
+                        </div>
                         <div class="setting-row" style="border-bottom:none;"><div class="setting-info"><div class="setting-name" data-i18n="road_sense.bs_position">Position</div></div>
                             <div class="setting-control" style="display:flex;flex-wrap:wrap;">
                                 <button class="btn btn-secondary" id="bsCornerTl" style="margin:0 8px 8px 0;" onclick="RoadSenseSettings.bsSetCorner('tl')" data-i18n="road_sense.bs_corner_tl">Top-left</button>

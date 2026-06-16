@@ -11,6 +11,22 @@ It is intentionally separate from the older historical lag write-up in
 `docs/LAG_AND_GPU_INVESTIGATION.md`, which mixes earlier SD-card, recording,
 and architecture findings.
 
+## Repo follow-up (2026-06-16)
+
+The current repo now includes a mitigation based on the findings below:
+
+- blind-spot can start a **blind-spot-only** pipeline purpose
+- the heavy recorder path can remain off until recording/surveillance truly
+  needs it
+- runtime status now exposes:
+  - `pipelinePurpose`
+  - `fullPipelineReady`
+  - `recorderRenderActive`
+
+So the observations in this document are still useful, but the intended runtime
+shape has changed: blind-spot should no longer need to imply a full recorder
+pipeline by design.
+
 ---
 
 ## 1. The debugging rule that mattered most

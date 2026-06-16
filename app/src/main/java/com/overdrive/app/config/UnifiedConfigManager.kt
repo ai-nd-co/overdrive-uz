@@ -287,6 +287,12 @@ object UnifiedConfigManager {
         if (!blindspot.has("projExp")) blindspot.put("projExp", 1.0)
         if (!blindspot.has("rearRoll")) blindspot.put("rearRoll", 0.0)
         if (!blindspot.has("rearPitch")) blindspot.put("rearPitch", 0.0)
+        val geometry = blindspot.optJSONObject("geometry") ?: JSONObject().also {
+            blindspot.put("geometry", it)
+        }
+        if (!geometry.has("sizePct")) geometry.put("sizePct", 40)
+        if (!geometry.has("corner")) geometry.put("corner", "tr")
+        if (!geometry.has("positionMode")) geometry.put("positionMode", "manual")
         val reverseGeometry = blindspot.optJSONObject("reverseGeometry") ?: JSONObject().also {
             blindspot.put("reverseGeometry", it)
         }

@@ -104,6 +104,7 @@ public class GpuSurveillancePipeline {
     // position/size stay correct across portrait↔landscape. <=0 sizePct = unset.
     private volatile int bsSizePct = 40;
     private volatile String bsCorner = "tr";
+    private volatile String bsPositionMode = "manual";
     private volatile int bsLastPanelW = -1, bsLastPanelH = -1;  // for rotation detect
     // Whether the layer is currently shown (turn-triggered / debug-preview gates it).
     private volatile boolean bsLayerVisible = false;
@@ -140,6 +141,11 @@ public class GpuSurveillancePipeline {
     private volatile int windshieldCameraIdConfig = -1;
 
     // Mode tracking
+    private enum PipelinePurpose {
+        FULL,
+        BLINDSPOT_ONLY
+    }
+
     private enum Mode {
         IDLE,           // Nothing active
         NORMAL_RECORDING,   // User manually recording
@@ -148,6 +154,7 @@ public class GpuSurveillancePipeline {
     // volatile: read from worker threads (IdleShutdown, IPC, GL yield) without
     // taking the monitor in stop()/start().
     private volatile Mode currentMode = Mode.IDLE;
+    private volatile PipelinePurpose pipelinePurpose = PipelinePurpose.FULL;
 
     // External "keep pipeline alive" predicate, e.g. PROXIMITY_GUARD MONITORING
     // where currentMode is IDLE and recorder isn't recording yet, but the
@@ -856,6 +863,12 @@ public class GpuSurveillancePipeline {
                 return;
             }
 
+            if (pipelinePurpose == PipelinePurpose.BLINDSPOT_ONLY) {
+                logger.info("Batched apply: blind-spot-only pipeline active — settings persisted, "
+                    + "full recorder reinit deferred until recording/surveillance uses the pipeline");
+                return;
+            }
+
             if (encoder == null) {
                 logger.info("Batched apply: encoder not yet initialized — settings persisted, will apply on init");
                 return;
@@ -1089,6 +1102,10 @@ public class GpuSurveillancePipeline {
      * SOTA: Properly synchronizes with GL thread to prevent EGL_BAD_SURFACE errors.
      */
     private void reinitializeEncoder() throws Exception {
+        if (pipelinePurpose == PipelinePurpose.BLINDSPOT_ONLY) {
+            logger.info("Reinitializing encoder skipped: blind-spot-only pipeline has no full recorder stack");
+            return;
+        }
         logger.info("Reinitializing encoder...");
         
         // SOTA: First, release recorder's encoder surface on GL thread
@@ -1379,7 +1396,7 @@ public class GpuSurveillancePipeline {
      * @throws Exception if initialization fails
      */
     public void init() throws Exception {
-        init(savedAssetManager, savedContext);
+        init(savedAssetManager, savedContext, PipelinePurpose.FULL);
     }
     
     /**
@@ -1389,7 +1406,7 @@ public class GpuSurveillancePipeline {
      * @throws Exception if initialization fails
      */
     public void init(android.content.res.AssetManager assetManager) throws Exception {
-        init(assetManager, null);
+        init(assetManager, null, PipelinePurpose.FULL);
     }
     
     /**
@@ -1400,6 +1417,12 @@ public class GpuSurveillancePipeline {
      * @throws Exception if initialization fails
      */
     public void init(android.content.res.AssetManager assetManager, android.content.Context context) throws Exception {
+        init(assetManager, context, PipelinePurpose.FULL);
+    }
+
+    private void init(android.content.res.AssetManager assetManager,
+                      android.content.Context context,
+                      PipelinePurpose purpose) throws Exception {
         if (initialized) {
             logger.warn("Already initialized");
             return;
@@ -1409,12 +1432,25 @@ public class GpuSurveillancePipeline {
         if (assetManager != null) this.savedAssetManager = assetManager;
         if (context != null) this.savedContext = context;
         
-        logger.info("Initializing GPU surveillance pipeline...");
+        pipelinePurpose = purpose;
+        logger.info("Initializing GPU surveillance pipeline (purpose=" + purpose + ")...");
         
         // Ensure output directory exists
         if (!eventOutputDir.exists()) {
             eventOutputDir.mkdirs();
         }
+
+        final boolean fullPipeline = purpose == PipelinePurpose.FULL;
+
+        // Resolve the camera profile once so both the full pipeline and the
+        // blind-spot-only warm path use the exact same camera geometry.
+        com.overdrive.app.camera.ResolvedCameraConfig resolvedCamera =
+            com.overdrive.app.camera.CameraConfigResolver.resolve(getVehicleModel());
+        float[] quadrantStripOffsetX = resolvedCamera.getQuadrantStripOffsetX();
+        float[] quadrantCornerOffsetsXY = resolvedCamera.getQuadrantCornerOffsetsXY();
+        com.overdrive.app.camera.CameraProfile profile = resolvedCamera.getProfile();
+        this.lastQuadrantStripOffsetX = quadrantStripOffsetX;
+        final int fps = loadTargetFps();
         
         // SOTA: Release any stuck encoder resources before creating new one
         // This helps recover from previous crashes that left encoder in bad state
@@ -1428,161 +1464,123 @@ public class GpuSurveillancePipeline {
             encoder = null;
         }
         
-        // 1. Create hardware encoder (shared by normal recording and surveillance)
-        // Use config settings for bitrate, codec, and FPS. The encoder's KEY_FRAME_RATE
-        // must match the camera's setCameraFps(), otherwise the encoder's PTS pacing
-        // diverges from actual frame delivery and recorded video plays back at the
-        // wrong speed (faster or slower than realtime).
-        String codecMimeType = config.getCodecMimeType();
-        int bitrate = config.getEffectiveBitrate();
-        int fps = loadTargetFps();
-        final boolean cpuEngine = "CPU".equals(
-            com.overdrive.app.config.UnifiedConfigManager.getRecordingEngine());
-        // Resolution scale (snapshot once so encoder + recorder match).
-        final int resScale = loadResolutionScale();
-        final int encW = scaleEncoderDim(encoderWidth, resScale);
-        final int encH = scaleEncoderDim(encoderHeight, resScale);
-        logger.info("Creating encoder with config: " +
-            (codecMimeType.contains("hevc") ? "H.265" : "H.264") +
-            " @ " + fps + "fps, " + (bitrate / 1_000_000) + " Mbps, "
-            + encW + "x" + encH + " (" + resScale + "% of native), engine="
-            + (cpuEngine ? "CPU" : "GPU"));
-        encoder = new HardwareEventRecorderGpu(encW, encH, fps, bitrate, codecMimeType);
-
-        // Pre-load saved pre-record duration BEFORE encoder.init() so the
-        // byte ring is sized correctly on first allocation. Mode-aware:
-        // when the persisted mode is PROXIMITY_GUARD, prefer the proximity
-        // tab's value so cold boot is symmetric with the codec-reinit
-        // path (see reinitializeEncoder at the same point in the file).
-        // Without this, cold boot with mode=PROXIMITY_GUARD briefly sizes
-        // the ring to surveillance's value before proximityController.start()
-        // resizes it; functionally fine (no realloc) but inconsistent.
         SurveillanceConfig preLoadedConfig = null;
-        int preRecordSec = -1;
-        try {
-            // Mode-aware preference: read mode FROM CONFIG (RecordingModeManager
-            // isn't yet constructed at this point in init()). UnifiedConfigManager
-            // exposes the persisted mode under recording.mode.
+
+        if (fullPipeline) {
+            // 1. Create hardware encoder (shared by normal recording and surveillance)
+            // Use config settings for bitrate, codec, and FPS. The encoder's KEY_FRAME_RATE
+            // must match the camera's setCameraFps(), otherwise the encoder's PTS pacing
+            // diverges from actual frame delivery and recorded video plays back at the
+            // wrong speed (faster or slower than realtime).
+            String codecMimeType = config.getCodecMimeType();
+            int bitrate = config.getEffectiveBitrate();
+            final boolean cpuEngine = "CPU".equals(
+                com.overdrive.app.config.UnifiedConfigManager.getRecordingEngine());
+            // Resolution scale (snapshot once so encoder + recorder match).
+            final int resScale = loadResolutionScale();
+            final int encW = scaleEncoderDim(encoderWidth, resScale);
+            final int encH = scaleEncoderDim(encoderHeight, resScale);
+            logger.info("Creating encoder with config: " +
+                (codecMimeType.contains("hevc") ? "H.265" : "H.264") +
+                " @ " + fps + "fps, " + (bitrate / 1_000_000) + " Mbps, "
+                + encW + "x" + encH + " (" + resScale + "% of native), engine="
+                + (cpuEngine ? "CPU" : "GPU"));
+            encoder = new HardwareEventRecorderGpu(encW, encH, fps, bitrate, codecMimeType);
+
+            int preRecordSec = -1;
             try {
-                org.json.JSONObject recCfg =
-                    com.overdrive.app.config.UnifiedConfigManager.getRecording();
-                String persistedMode = recCfg.optString("mode", "");
-                if ("PROXIMITY_GUARD".equals(persistedMode)) {
-                    org.json.JSONObject pgCfg =
-                        com.overdrive.app.config.UnifiedConfigManager.getProximityGuard();
-                    int v = pgCfg.optInt("preRecordSeconds", -1);
-                    if (v > 0) preRecordSec = v;
+                try {
+                    org.json.JSONObject recCfg =
+                        com.overdrive.app.config.UnifiedConfigManager.getRecording();
+                    String persistedMode = recCfg.optString("mode", "");
+                    if ("PROXIMITY_GUARD".equals(persistedMode)) {
+                        org.json.JSONObject pgCfg =
+                            com.overdrive.app.config.UnifiedConfigManager.getProximityGuard();
+                        int v = pgCfg.optInt("preRecordSeconds", -1);
+                        if (v > 0) preRecordSec = v;
+                    }
+                } catch (Throwable t) {
+                    logger.debug("Cold-boot mode-aware pre-record lookup failed: " + t.getMessage());
                 }
-            } catch (Throwable t) {
-                logger.debug("Cold-boot mode-aware pre-record lookup failed: " + t.getMessage());
-            }
-            if (preRecordSec <= 0) {
-                SurveillanceConfigManager configManager = new SurveillanceConfigManager();
-                if (configManager.configExists()) {
-                    preLoadedConfig = configManager.loadConfig();
-                    preRecordSec = preLoadedConfig.getPreRecordSeconds();
+                if (preRecordSec <= 0) {
+                    SurveillanceConfigManager configManager = new SurveillanceConfigManager();
+                    if (configManager.configExists()) {
+                        preLoadedConfig = configManager.loadConfig();
+                        preRecordSec = preLoadedConfig.getPreRecordSeconds();
+                    }
                 }
+                if (preRecordSec > 0) {
+                    encoder.setPreRecordDuration(preRecordSec);
+                    logger.info("Pre-applied pre-record duration: " + preRecordSec + "s");
+                }
+            } catch (Exception e) {
+                logger.warn("Failed to pre-load config (will retry after init): " + e.getMessage());
             }
-            if (preRecordSec > 0) {
-                encoder.setPreRecordDuration(preRecordSec);
-                logger.info("Pre-applied pre-record duration: " + preRecordSec + "s");
+
+            if (cpuEngine) {
+                encoder.setByteBufferInput(true);
             }
-        } catch (Exception e) {
-            logger.warn("Failed to pre-load config (will retry after init): " + e.getMessage());
-        }
 
-        // CPU engine: byte-buffer NV12 input (no GPU input surface) before init().
-        if (cpuEngine) {
-            encoder.setByteBufferInput(true);
-        }
+            encoder.init();
 
-        encoder.init();
+            try {
+                com.overdrive.app.storage.StorageManager.getInstance()
+                    .setEncoderWritingProbe(() -> {
+                        HardwareEventRecorderGpu e = this.encoder;
+                        return e != null && e.isWritingToFile();
+                    });
+            } catch (Exception e) {
+                logger.warn("Failed to wire encoder writing probe: " + e.getMessage());
+            }
 
-        // Wire the StorageManager cleanup gate (RC9). Field-deref lambda so
-        // reinit-driven encoder swaps don't leave a stale instance ref.
-        try {
-            com.overdrive.app.storage.StorageManager.getInstance()
-                .setEncoderWritingProbe(() -> {
-                    HardwareEventRecorderGpu e = this.encoder;
-                    return e != null && e.isWritingToFile();
+            // 2. Create GPU mosaic recorder (shared) with profile-driven viewport
+            // and per-quadrant offsets. Tang gets 2560x1440 instead of 2560x1920.
+            recorder = new GpuMosaicRecorder(quadrantStripOffsetX, encW, encH);
+            recorder.setSegmentRotatedListener(this::noteSegmentRotated);
+            if (telemetryCollector != null) {
+                recorder.setTelemetryCollector(telemetryCollector);
+            }
+            recorder.setOverlayEnabled(overlayEnabledConfig);
+            recorder.setRecordingLayout(recordingLayoutConfig);
+
+            // 3. Create GPU downscaler with profile-driven offsets
+            downscaler = new GpuDownscaler(quadrantStripOffsetX);
+
+            // 4. Create surveillance engine (uses shared recorder)
+            sentry = new SurveillanceEngineGpu();
+            sentry.init(eventOutputDir, downscaler, assetManager, context);
+            sentry.setRecorder(recorder);
+            sentry.setCameraStripHeight(cameraHeight);
+            if (profile != null) {
+                sentry.setCameraVerticalFovDeg(new float[]{
+                        profile.getVerticalFovDeg(0),
+                        profile.getVerticalFovDeg(1),
+                        profile.getVerticalFovDeg(2),
+                        profile.getVerticalFovDeg(3),
                 });
-        } catch (Exception e) {
-            logger.warn("Failed to wire encoder writing probe: " + e.getMessage());
-        }
+            }
 
-        // Resolve the camera profile NOW so the recorder, downscaler, foveated
-        // cropper, and PanoramicCameraGpu all share consistent per-quadrant
-        // strip-X offsets. Profile inference uses the vehicle model + any
-        // user-saved override in UnifiedConfigManager.camera.cameraProfile.
-        com.overdrive.app.camera.ResolvedCameraConfig resolvedCamera =
-            com.overdrive.app.camera.CameraConfigResolver.resolve(getVehicleModel());
-        float[] quadrantStripOffsetX = resolvedCamera.getQuadrantStripOffsetX();
-        float[] quadrantCornerOffsetsXY = resolvedCamera.getQuadrantCornerOffsetsXY();
-        // FIX (audit R6): cache for reinitializeEncoder()'s recorder=null branch.
-        this.lastQuadrantStripOffsetX = quadrantStripOffsetX;
-
-        // 2. Create GPU mosaic recorder (shared) with profile-driven viewport
-        // and per-quadrant offsets. Tang gets 2560x1440 instead of 2560x1920.
-        recorder = new GpuMosaicRecorder(quadrantStripOffsetX, encW, encH);
-        // Note: recorder.init() will be called after EGL context is created by camera
-
-        // FIX (audit R1, RESIDUAL): stamp lastSegmentRotateMs on every
-        // segment close so RecordingModeManager's wedge ticker can grace-
-        // window the between-segments isRecording()=false flicker.
-        recorder.setSegmentRotatedListener(this::noteSegmentRotated);
-
-        // Wire up telemetry collector to new recorder if available
-        if (telemetryCollector != null) {
-            recorder.setTelemetryCollector(telemetryCollector);
-        }
-        // Apply persisted overlay enabled state to new recorder
-        recorder.setOverlayEnabled(overlayEnabledConfig);
-        // Apply persisted recording composition layout (standard / dashcam).
-        recorder.setRecordingLayout(recordingLayoutConfig);
-
-        // 3. Create GPU downscaler with profile-driven offsets
-        downscaler = new GpuDownscaler(quadrantStripOffsetX);
-        // Note: downscaler.init() will be called after EGL context is created by camera
-
-        // 4. Create surveillance engine (uses shared recorder)
-        sentry = new SurveillanceEngineGpu();
-        sentry.init(eventOutputDir, downscaler, assetManager, context);  // Pass Context for Java TFLite
-        sentry.setRecorder(recorder);  // Share recorder with normal recording
-        // Per-vehicle camera-tile height for the foveated FOV scaling math
-        // in DistanceEstimator. Seal=960, Tang=720. Without this the
-        // foveated path uses a Seal-specific 0.66 ratio and reads ~30%
-        // long on Tang.
-        sentry.setCameraStripHeight(cameraHeight);
-        // Per-quadrant vertical FOV from the active camera profile.
-        // Without this, the engine uses uniform 110° for all four
-        // quadrants — which inflates side-camera distances by ~70%
-        // because side mirrors carry tighter optics than the
-        // front/rear ultra-wide fisheyes.
-        com.overdrive.app.camera.CameraProfile profile = resolvedCamera.getProfile();
-        if (profile != null) {
-            sentry.setCameraVerticalFovDeg(new float[]{
-                    profile.getVerticalFovDeg(0),
-                    profile.getVerticalFovDeg(1),
-                    profile.getVerticalFovDeg(2),
-                    profile.getVerticalFovDeg(3),
-            });
-        }
-
-        // 4b. Apply saved config (use the pre-loaded one if available so we don't
-        // hit disk twice).
-        try {
-            if (preLoadedConfig == null) {
-                SurveillanceConfigManager configManager = new SurveillanceConfigManager();
-                if (configManager.configExists()) {
-                    preLoadedConfig = configManager.loadConfig();
+            try {
+                if (preLoadedConfig == null) {
+                    SurveillanceConfigManager configManager = new SurveillanceConfigManager();
+                    if (configManager.configExists()) {
+                        preLoadedConfig = configManager.loadConfig();
+                    }
                 }
+                if (preLoadedConfig != null) {
+                    sentry.setConfig(preLoadedConfig);
+                    logger.info("Loaded saved surveillance config");
+                }
+            } catch (Exception e) {
+                logger.warn("Failed to load saved config, using defaults: " + e.getMessage());
             }
-            if (preLoadedConfig != null) {
-                sentry.setConfig(preLoadedConfig);
-                logger.info("Loaded saved surveillance config");
-            }
-        } catch (Exception e) {
-            logger.warn("Failed to load saved config, using defaults: " + e.getMessage());
+        } else {
+            encoder = null;
+            recorder = null;
+            downscaler = null;
+            sentry = null;
+            bitrateController = null;
+            logger.info("Blind-spot-only startup: skipping recorder, encoder, AI, and pre-record setup");
         }
         
         // 5. Create camera (this creates EGL context). Pass the profile's
@@ -1747,38 +1745,38 @@ public class GpuSurveillancePipeline {
             }
         }
 
-        // 6. Create adaptive bitrate controller
-        bitrateController = new AdaptiveBitrateController(encoder, 6_000_000);
-
-        // Register a single config-change listener that pushes rectifyStrength
-        // edits to the live recorder. Listener fires on ANY recording-section
-        // update (the listener API is section-granular, not field-granular);
-        // we re-read the rectifyStrength field and push, dedupe is handled by
-        // the recorder setter (no-op when the value didn't change).
-        // Idempotent registration: deregister any prior registration first so
-        // re-init paths (encoder reinit, profile change) don't stack listeners.
-        try {
-            if (rectifyConfigListener != null) {
+        if (rectifyConfigListener != null) {
+            try {
                 com.overdrive.app.config.UnifiedConfigManager
                     .removeListener(rectifyConfigListener);
+            } catch (Throwable ignored) {}
+            rectifyConfigListener = null;
+        }
+
+        if (fullPipeline) {
+            bitrateController = new AdaptiveBitrateController(encoder, 6_000_000);
+
+            try {
+                rectifyConfigListener = (section, sectionConfig) -> {
+                    if (!"recording".equals(section)) return;
+                    GpuMosaicRecorder activeRecorder = recorder;
+                    if (activeRecorder == null) return;
+                    int strength = sectionConfig.optInt("rectifyStrength", 0);
+                    if (strength < 0) strength = 0;
+                    if (strength > 100) strength = 100;
+                    activeRecorder.setRectifyStrength((float) strength);
+                };
+                com.overdrive.app.config.UnifiedConfigManager
+                    .addListener(rectifyConfigListener);
+            } catch (Throwable t) {
+                logger.warn("Failed to register rectify config listener: " + t.getMessage());
             }
-            rectifyConfigListener = (section, sectionConfig) -> {
-                if (!"recording".equals(section)) return;
-                GpuMosaicRecorder activeRecorder = recorder;
-                if (activeRecorder == null) return;
-                int strength = sectionConfig.optInt("rectifyStrength", 0);
-                if (strength < 0) strength = 0;
-                if (strength > 100) strength = 100;
-                activeRecorder.setRectifyStrength((float) strength);
-            };
-            com.overdrive.app.config.UnifiedConfigManager
-                .addListener(rectifyConfigListener);
-        } catch (Throwable t) {
-            logger.warn("Failed to register rectify config listener: " + t.getMessage());
+        } else {
+            bitrateController = null;
         }
 
         initialized = true;
-        logger.info( "GPU surveillance pipeline initialized");
+        logger.info("GPU surveillance pipeline initialized (purpose=" + pipelinePurpose + ")");
     }
     
     /**
@@ -1787,7 +1785,7 @@ public class GpuSurveillancePipeline {
      * @throws Exception if start fails
      */
     public void start() throws Exception {
-        start(false);
+        start(false, PipelinePurpose.FULL);
     }
     
     /**
@@ -1797,6 +1795,14 @@ public class GpuSurveillancePipeline {
      * @throws Exception if start fails
      */
     public void start(boolean autoStartRecording) throws Exception {
+        start(autoStartRecording, PipelinePurpose.FULL);
+    }
+
+    public void startBlindSpotOnly() throws Exception {
+        start(false, PipelinePurpose.BLINDSPOT_ONLY);
+    }
+
+    private void start(boolean autoStartRecording, PipelinePurpose purpose) throws Exception {
         // CRITICAL: claim the start-in-progress slot to prevent race
         // conditions. Multiple threads may call start() concurrently
         // (HTTP + WebSocket). We use `starting` to block concurrent starts
@@ -1827,12 +1833,13 @@ public class GpuSurveillancePipeline {
         
         try {
             // Reinitialize if stopped (encoder/recorder were released)
-            if (!initialized) {
-                init();
+            if (!initialized || pipelinePurpose != purpose) {
+                init(savedAssetManager, savedContext, purpose);
             }
             
-            logger.info( "Starting GPU pipeline (autoRecord=" + autoStartRecording + ")...");
-            final boolean cpuEngine = "CPU".equals(
+            logger.info("Starting GPU pipeline (purpose=" + purpose
+                + ", autoRecord=" + autoStartRecording + ")...");
+            final boolean cpuEngine = purpose == PipelinePurpose.FULL && "CPU".equals(
                 com.overdrive.app.config.UnifiedConfigManager.getRecordingEngine());
 
             // Re-resolve camera config before starting — user may have changed
@@ -1990,7 +1997,7 @@ public class GpuSurveillancePipeline {
             }
 
             // Set callback to start recording when recorder is ready
-            if (autoStartRecording) {
+            if (autoStartRecording && purpose == PipelinePurpose.FULL) {
                 recordingMode = true;
                 camera.setRecorderInitCallback(this::autoStartRecordingWhenReady);
                 if (cpuEngine) {
@@ -2002,7 +2009,7 @@ public class GpuSurveillancePipeline {
 
             if (cpuEngine) {
                 logger.info("CPU recording engine already wired before camera start");
-            } else if (camera.getEglCore() != null) {
+            } else if (purpose == PipelinePurpose.FULL && camera.getEglCore() != null) {
                 // Initialize recorder on GL thread (CRITICAL: must be on GL thread!)
                 camera.initRecorderOnGlThread(recorder, encoder);
                 logger.info( "Recorder initialization scheduled on GL thread");
@@ -2033,7 +2040,7 @@ public class GpuSurveillancePipeline {
             // checkPendingRecording(). Without this, the wedge persists
             // until either RMM's wedge ticker re-issues startRecording()
             // (slow self-heal, may be >30s) or the caller invokes again.
-            if (pendingRecordingPrefix != null && encoder != null) {
+            if (purpose == PipelinePurpose.FULL && pendingRecordingPrefix != null && encoder != null) {
                 logger.info("start(): rebinding orphan deferred-recording request "
                     + "to fresh encoder (prefix=" + pendingRecordingPrefix + ")");
                 encoder.setFormatAvailableListener(() -> {
@@ -2048,7 +2055,8 @@ public class GpuSurveillancePipeline {
                 });
             }
 
-            logger.info( "GPU pipeline started (streaming on-demand, surveillance NOT auto-enabled)");
+            logger.info("GPU pipeline started (purpose=" + purpose
+                + ", streaming on-demand, surveillance NOT auto-enabled)");
 
         } catch (Exception e) {
             // Reset flags on failure so retry is possible. Both `running`
@@ -2370,6 +2378,15 @@ public class GpuSurveillancePipeline {
      * @param prefix Filename prefix (e.g., "cam", "proximity", "event")
      */
     public void startRecording(java.io.File outputDir, String prefix) {
+        if (isBlindSpotOnlyMode()) {
+            try {
+                upgradeToFullPipeline("recording start");
+            } catch (Exception e) {
+                logger.error("startRecording: failed to upgrade blind-spot-only pipeline", e);
+                return;
+            }
+        }
+
         // DIAG (Finding A): log the exact recorder/encoder/format state on
         // every start request so a silent no-op explains itself in the field
         // log. If this line is ABSENT from a drive's log right after "Starting
@@ -3000,6 +3017,15 @@ public class GpuSurveillancePipeline {
      * SOTA: Ensures SD card is mounted if SD card storage is selected.
      */
     public void enableSurveillance() {
+        if (isBlindSpotOnlyMode()) {
+            try {
+                upgradeToFullPipeline("surveillance enable");
+            } catch (Exception e) {
+                logger.error("enableSurveillance: failed to upgrade blind-spot-only pipeline", e);
+                return;
+            }
+        }
+
         // Stop normal recording if active (mutually exclusive)
         if (currentMode == Mode.NORMAL_RECORDING) {
             logger.info("Stopping normal recording to enable surveillance (mutually exclusive)");
@@ -3694,6 +3720,16 @@ public class GpuSurveillancePipeline {
     public double getBlindSpotSteeringAngleDeg() { return bsSteeringAngleDeg; }
     public int getBlindSpotGear() { return bsCurrentGear; }
 
+    private String normalizeBsPositionMode(String mode) {
+        return "auto".equalsIgnoreCase(mode) ? "auto" : "manual";
+    }
+
+    private String resolveAutoBsCorner(String baseCorner, int mode) {
+        String row = (baseCorner != null && baseCorner.startsWith("b")) ? "b" : "t";
+        String col = (mode == 7) ? "l" : "r";
+        return row + col;
+    }
+
     public void onGearChanged(int gear) {
         if (gear != bsCurrentGear) {
             logger.info("BS: gear changed to " + com.overdrive.app.monitor.GearMonitor.gearToString(gear));
@@ -3791,6 +3827,13 @@ public class GpuSurveillancePipeline {
             }
         } finally {
             bsLifecycleLock.unlock();
+        }
+        if (!bsReverseGeometryActive && "auto".equals(bsPositionMode) && (mode == 7 || mode == 8)) {
+            resolveBsGeometry(false);
+            if (bsLayerVisible && bsLayer != null) {
+                int[] g = bsGeomRect;
+                bsLayer.setGeometry(g[0], g[1], g[2], g[3]);
+            }
         }
     }
 
@@ -4125,9 +4168,15 @@ public class GpuSurveillancePipeline {
                 // Preset form (orientation-safe): recompute px from the live panel.
                 int sizePct = g.optInt("sizePct", reverseMode ? 56 : bsSizePct);
                 String corner = g.optString("corner", reverseMode ? "tr" : bsCorner);
+                String positionMode = normalizeBsPositionMode(
+                    g.optString("positionMode", reverseMode ? "manual" : bsPositionMode));
                 if (!reverseMode) {
                     bsSizePct = sizePct;
                     bsCorner = corner;
+                    bsPositionMode = positionMode;
+                }
+                if (!reverseMode && "auto".equals(positionMode)) {
+                    corner = resolveAutoBsCorner(corner, bsViewMode);
                 }
                 r = presetRect(panel, sizePct, corner);
             } else if (g != null && g.has("x") && g.has("w")) {
@@ -4174,6 +4223,10 @@ public class GpuSurveillancePipeline {
      *  panel width, height keeps the BS 4:3 aspect, inset 24px from the chosen
      *  corner (tl/tr/bl/br). Persists to UCM + applies live. */
     public void setBsGeometryPreset(int pct, String corner) {
+        setBsGeometryPreset(pct, corner, null);
+    }
+
+    public void setBsGeometryPreset(int pct, String corner, String positionMode) {
         try {
             android.content.Context ctx = savedContext;
             if (ctx == null) ctx = com.overdrive.app.daemon.CameraDaemon.getAppContext();
@@ -4181,23 +4234,22 @@ public class GpuSurveillancePipeline {
                 ? com.overdrive.app.surveillance.BsNativeLayer.displaySize(ctx)
                 : new android.graphics.Point(1920, 1080);
             int p = Math.max(15, Math.min(pct, 90));
-            int w = (int) (panel.x * (p / 100.0));
-            int h = (int) (w * (double) BS_HEIGHT / BS_WIDTH);
-            int inset = 24;
-            boolean right = corner == null || corner.endsWith("r");
-            boolean bottom = corner != null && corner.startsWith("b");
-            int x = right ? panel.x - w - inset : inset;
-            int y = bottom ? panel.y - h - inset : inset;
             // Persist the PRESET (sizePct + corner), NOT absolute px — so it stays
             // correct across portrait↔landscape rotation. resolveBsGeometry()
             // recomputes the px rect from the LIVE panel on enable + rotation.
             bsSizePct = p;
             bsCorner = (corner != null) ? corner : "tr";
+            bsPositionMode = normalizeBsPositionMode(
+                positionMode != null ? positionMode : bsPositionMode);
             org.json.JSONObject g = new org.json.JSONObject();
-            g.put("sizePct", p); g.put("corner", bsCorner);
+            g.put("sizePct", p);
+            g.put("corner", bsCorner);
+            g.put("positionMode", bsPositionMode);
             com.overdrive.app.config.UnifiedConfigManager.updateSection("blindspot",
                 new org.json.JSONObject().put("geometry", g));
-            setBsGeometry(x, y, w, h);   // apply now for the current orientation
+            resolveBsGeometry(false);
+            int[] r = bsGeomRect;
+            setBsGeometry(r[0], r[1], r[2], r[3]);   // apply now for the current orientation
         } catch (Throwable t) {
             logger.warn("setBsGeometryPreset failed: " + t.getMessage());
         }
@@ -4736,6 +4788,51 @@ public class GpuSurveillancePipeline {
      */
     public boolean isRunning() {
         return running;
+    }
+
+    public boolean isBlindSpotOnlyMode() {
+        return pipelinePurpose == PipelinePurpose.BLINDSPOT_ONLY;
+    }
+
+    public boolean isFullPipelineReady() {
+        return running
+            && pipelinePurpose == PipelinePurpose.FULL
+            && recorder != null
+            && encoder != null
+            && downscaler != null
+            && sentry != null;
+    }
+
+    public String getPipelinePurposeName() {
+        return running ? pipelinePurpose.name() : "IDLE";
+    }
+
+    public boolean isRecorderRenderActive() {
+        GpuMosaicRecorder activeRecorder = recorder;
+        return activeRecorder != null && activeRecorder.isGpuRenderActive();
+    }
+
+    public String getBlindSpotPositionMode() {
+        return bsPositionMode;
+    }
+
+    public void upgradeToFullPipeline(String reason) throws Exception {
+        if (isFullPipelineReady()) {
+            return;
+        }
+        boolean rearmBlindSpot = blindSpotEnabled;
+        int rearmView = bsViewMode;
+        logger.info("Upgrading pipeline to FULL for " + reason
+            + " (was=" + pipelinePurpose + ", rearmBlindSpot=" + rearmBlindSpot + ")");
+        stop();
+        start(false, PipelinePurpose.FULL);
+        if (rearmBlindSpot && running) {
+            try {
+                enableBlindSpot(rearmView);
+            } catch (Exception e) {
+                logger.warn("Blind-spot re-arm after full upgrade failed: " + e.getMessage());
+            }
+        }
     }
 
     /**

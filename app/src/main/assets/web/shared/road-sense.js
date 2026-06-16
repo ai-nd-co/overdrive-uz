@@ -54,7 +54,8 @@ BYD.roadSense = {
         // On-screen card size (% of panel width) + corner. Persisted as a preset
         // (not absolute px) so it stays correct across portrait/landscape rotation.
         bsSizePct: 40,
-        bsCorner: 'tr'
+        bsCorner: 'tr',
+        bsPositionMode: 'manual'
     },
 
     async init() {
@@ -139,6 +140,9 @@ BYD.roadSense = {
                 var geo = bs.geometry || {};
                 if (typeof geo.sizePct === 'number') c.bsSizePct = this._clamp(geo.sizePct, 15, 90);
                 if (typeof geo.corner === 'string') c.bsCorner = geo.corner;
+                if (typeof geo.positionMode === 'string') {
+                    c.bsPositionMode = (String(geo.positionMode).toLowerCase() === 'auto') ? 'auto' : 'manual';
+                }
             }
         } catch (e) {
             console.warn('RoadSense: failed to load config:', e);
@@ -240,6 +244,7 @@ BYD.roadSense = {
         var szVal = document.getElementById('bsSizeVal');
         if (szEl) szEl.value = String(c.bsSizePct);
         if (szVal) szVal.textContent = c.bsSizePct + '%';
+        this._bsHighlightPositionMode(c.bsPositionMode || 'manual');
         this._bsHighlightCorner(c.bsCorner || 'tr');
     },
 
@@ -625,6 +630,25 @@ BYD.roadSense = {
         this._bsPushGeometry();
     },
 
+    bsSetPositionMode(mode) {
+        this.config.bsPositionMode = (mode === 'auto') ? 'auto' : 'manual';
+        this._bsHighlightPositionMode(this.config.bsPositionMode);
+        this._bsPushGeometry();
+    },
+
+    _bsHighlightPositionMode(mode) {
+        var manual = document.getElementById('bsPositionManual');
+        var autoBtn = document.getElementById('bsPositionAuto');
+        if (manual) {
+            if (mode === 'manual') manual.classList.add('active');
+            else manual.classList.remove('active');
+        }
+        if (autoBtn) {
+            if (mode === 'auto') autoBtn.classList.add('active');
+            else autoBtn.classList.remove('active');
+        }
+    },
+
     /** Highlight the currently-selected corner button so the saved position is
      *  visible at a glance (M3 tonal-selection). */
     _bsHighlightCorner(corner) {
@@ -641,9 +665,10 @@ BYD.roadSense = {
         var c = this.config;
         var pct = c.bsSizePct || 40;
         var corner = c.bsCorner || 'tr';
+        var mode = (c.bsPositionMode === 'auto') ? 'auto' : 'manual';
         if (this._bsGeomTimer) clearTimeout(this._bsGeomTimer);
         this._bsGeomTimer = setTimeout(function () {
-            fetch('/api/bs/geometry/preset/' + pct + '/' + corner, { method: 'POST' })
+            fetch('/api/bs/geometry/preset/' + pct + '/' + corner + '/' + mode, { method: 'POST' })
                 .catch(function () {});
         }, 120);
     },

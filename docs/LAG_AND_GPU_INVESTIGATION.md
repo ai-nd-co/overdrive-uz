@@ -68,6 +68,39 @@ Another focused runtime playbook now exists at:
 
 - `docs/GPU_PIPELINE_RUNTIME_ISOLATION.md`
 
+## Status update (2026-06-16, implementation follow-up)
+
+The repo now contains the first architectural fix for the blind-spot GPU path:
+
+- `/api/bs/enable` can now cold-start a **blind-spot-only** pano purpose instead
+  of always demanding the full recorder/surveillance stack.
+- The blind-spot-only path keeps the camera + native blind-spot lane available
+  but skips:
+  - recorder/encoder startup
+  - `GpuMosaicRecorder` GPU composition eligibility
+  - surveillance AI/downscaler setup
+- Recording or parked surveillance now **upgrade** that lightweight runtime back
+  to the full pipeline on demand.
+- `/status.recordingStatus` and `/api/bs/state` now expose more truthful runtime
+  signals:
+  - `pipelinePurpose`
+  - `fullPipelineReady`
+  - `recorderRenderActive`
+- The blind-spot settings UI now also supports `geometry.positionMode`:
+  - `manual`
+  - `auto`
+
+### Why this matters
+
+The important behavior change is:
+
+> enabling blind-spot no longer has to imply that the heavy recorder/compositor
+> path is live.
+
+That does **not** yet prove the final on-car GPU numbers are perfect, but it
+changes the architecture in the correct direction: warm blind-spot rendering can
+exist without automatically paying for the full recording path.
+
 That newer document records the June 16 daemon-isolation session that proved:
 
 - `sentry_daemon` is **not** the GPU eater

@@ -997,6 +997,9 @@ public class HttpServer {
                 recordingStatus.put("configuredMode", rmm.getCurrentMode().name());
                 recordingStatus.put("isRecording", pipeline != null && pipeline.isRecording());
                 recordingStatus.put("pipelineRunning", pipeline != null && pipeline.isRunning());
+                recordingStatus.put("pipelinePurpose", pipeline != null ? pipeline.getPipelinePurposeName() : "IDLE");
+                recordingStatus.put("fullPipelineReady", pipeline != null && pipeline.isFullPipelineReady());
+                recordingStatus.put("recorderRenderActive", pipeline != null && pipeline.isRecorderRenderActive());
                 recordingStatus.put("gear", com.overdrive.app.recording.RecordingModeManager.gearToString(rmm.getCurrentGear()));
                 recordingStatus.put("accOn", rmm.isAccOn());
                 // modeActive distinguishes "user picked CONTINUOUS, recording

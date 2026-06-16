@@ -71,36 +71,43 @@ public class StreamingApiHandler {
      * should respond with starting=true so the client polls.
      */
     private static boolean ensurePanoStartedNonBlocking(GpuSurveillancePipeline pano) {
+        return ensurePanoStartedNonBlocking(pano, false);
+    }
+
+    private static boolean ensurePanoStartedNonBlocking(GpuSurveillancePipeline pano,
+                                                        boolean blindSpotOnly) {
         if (pano == null) return false;
-        if (pano.isRunning()) return true;
+        if (blindSpotOnly ? pano.isRunning() : pano.isFullPipelineReady()) return true;
         // Spawn a single warm-up worker. Re-entrant clicks see the flag
         // and short-circuit without enqueueing duplicate work.
         if (panoStartInFlight.compareAndSet(false, true)) {
             new Thread(() -> {
                 try {
-                    com.overdrive.app.camera.AvcHalWarmup warmup =
-                        new com.overdrive.app.camera.AvcHalWarmup();
-                    warmup.warmupAndWait();
-                    pano.start();
-                    // BS-ENABLE-001: self-arm the native blind-spot lane once pano
-                    // is genuinely running. The app-side BlindSpotControl.sync is a
-                    // one-shot POST with no re-poll (the old re-poll lived in the
-                    // deleted overlay service), so on a COLD ACC-on the initial
-                    // /api/bs/enable returns starting:true / throws NotReady and the
-                    // lane would otherwise never arm until the user re-toggles. Arm
-                    // it here, daemon-side, app-independently — enableBlindSpot is
-                    // idempotent and now past the running/camera gate.
-                    try {
-                        org.json.JSONObject bs =
-                            com.overdrive.app.config.UnifiedConfigManager.getBlindSpot();
-                        boolean want = bs != null && (bs.optBoolean("enabled", false)
-                            || bs.optBoolean("debugPreview", false));
-                        if (want && pano.isRunning()) {
-                            pano.enableBlindSpot(pano.getBlindSpotViewMode());
-                            CameraDaemon.log("BS: self-armed after pano cold-start");
+                    if (!pano.isRunning()) {
+                        com.overdrive.app.camera.AvcHalWarmup warmup =
+                            new com.overdrive.app.camera.AvcHalWarmup();
+                        warmup.warmupAndWait();
+                        if (blindSpotOnly) {
+                            pano.startBlindSpotOnly();
+                        } else {
+                            pano.start();
                         }
-                    } catch (Throwable t) {
-                        CameraDaemon.log("BS self-arm after pano start failed: " + t.getMessage());
+                    } else if (!blindSpotOnly && !pano.isFullPipelineReady()) {
+                        pano.upgradeToFullPipeline("streaming api demand");
+                    }
+                    if (blindSpotOnly) {
+                        try {
+                            org.json.JSONObject bs =
+                                com.overdrive.app.config.UnifiedConfigManager.getBlindSpot();
+                            boolean want = bs != null && (bs.optBoolean("enabled", false)
+                                || bs.optBoolean("debugPreview", false));
+                            if (want && pano.isRunning()) {
+                                pano.enableBlindSpot(pano.getBlindSpotViewMode());
+                                CameraDaemon.log("BS: self-armed after pano cold-start");
+                            }
+                        } catch (Throwable t) {
+                            CameraDaemon.log("BS self-arm after pano start failed: " + t.getMessage());
+                        }
                     }
                 } catch (Throwable t) {
                     CameraDaemon.log("ensurePanoStartedNonBlocking: " + t.getMessage());
@@ -217,7 +224,7 @@ public class StreamingApiHandler {
         }
         // Cold-start the pano pipeline async (same dedup as the stream path);
         // the overlay re-polls /api/bs/enable until running.
-        if (!ensurePanoStartedNonBlocking(pipeline)) {
+        if (!ensurePanoStartedNonBlocking(pipeline, true)) {
             JSONObject pending = new JSONObject();
             pending.put("success", false);
             pending.put("starting", true);
@@ -280,6 +287,10 @@ public class StreamingApiHandler {
         response.put("panoPipelineRunning", panoPipelineRunning);
         response.put("laneArmed", pipeline != null && pipeline.isBlindSpotLaneArmed());
         response.put("renderingActive", pipeline != null && pipeline.isBlindSpotRenderingActive());
+        response.put("pipelinePurpose", pipeline != null ? pipeline.getPipelinePurposeName() : "IDLE");
+        response.put("fullPipelineReady", pipeline != null && pipeline.isFullPipelineReady());
+        response.put("recorderRenderActive", pipeline != null && pipeline.isRecorderRenderActive());
+        response.put("positionMode", pipeline != null ? pipeline.getBlindSpotPositionMode() : "manual");
         response.put("currentView", pipeline != null ? pipeline.getBlindSpotViewMode() : 7);
         response.put("manualOverride", pipeline != null && pipeline.isBlindSpotManualOverride());
         response.put("triggerSource", pipeline != null ? pipeline.getBlindSpotTriggerSource() : "none");
@@ -324,9 +335,10 @@ public class StreamingApiHandler {
                 String[] p = tail.substring("preset/".length()).split("/");
                 int pct = Integer.parseInt(p[0]);
                 String corner = p.length > 1 ? p[1] : "tr";
-                if (pipeline != null) pipeline.setBsGeometryPreset(pct, corner);
+                String positionMode = p.length > 2 ? p[2] : null;
+                if (pipeline != null) pipeline.setBsGeometryPreset(pct, corner, positionMode);
             } catch (Exception e) {
-                HttpResponse.sendJsonError(out, "preset must be /preset/{pct}/{corner}: " + e.getMessage());
+                HttpResponse.sendJsonError(out, "preset must be /preset/{pct}/{corner}/{mode?}: " + e.getMessage());
                 return;
             }
         } else if (!tail.isEmpty()) {

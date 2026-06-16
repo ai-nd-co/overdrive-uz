@@ -458,6 +458,14 @@ public class GpuMosaicRecorder {
     }
 
     /**
+     * True when this recorder owns a live EGL encoder surface and can perform
+     * the heavy mosaic/dewarp/overlay GPU pass. False in control-only CPU mode.
+     */
+    public boolean isGpuRenderActive() {
+        return eglCore != null && encoderSurface != null;
+    }
+
+    /**
      * Initializes the GPU mosaic recorder.
      *
      * @param eglCore EGL context manager
