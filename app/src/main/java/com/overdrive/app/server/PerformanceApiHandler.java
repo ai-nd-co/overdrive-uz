@@ -93,6 +93,10 @@ public class PerformanceApiHandler {
         if (path.equals("/api/performance/ui-debug") && method.equals("GET")) {
             return handleUiDebug(out);
         }
+
+        if (path.startsWith("/api/performance/ui-debug-window") && method.equals("GET")) {
+            return handleUiDebugWindow(path, out);
+        }
         
         // GET /api/performance/parking-delta - Most recent completed park-and-return cycle.
         // Routed BEFORE the /soc prefix match below since both share the /soc-adjacent
@@ -200,6 +204,28 @@ public class PerformanceApiHandler {
             return true;
         } catch (Exception e) {
             logger.error("Failed to get UI debug snapshot", e);
+            HttpResponse.sendJson(out, "{\"error\": \"" + e.getMessage() + "\"}");
+            return true;
+        }
+    }
+
+    private static boolean handleUiDebugWindow(String path, OutputStream out) throws Exception {
+        try {
+            long ms = 3000L;
+            int q = path.indexOf('?');
+            if (q >= 0 && q + 1 < path.length()) {
+                String[] parts = path.substring(q + 1).split("&");
+                for (String part : parts) {
+                    if (part.startsWith("ms=")) {
+                        try { ms = Long.parseLong(part.substring(3)); } catch (Exception ignored) {}
+                    }
+                }
+            }
+            PerformanceMonitor monitor = PerformanceMonitor.getInstance();
+            HttpResponse.sendJson(out, monitor.getUiDebugWindow(ms).toString());
+            return true;
+        } catch (Exception e) {
+            logger.error("Failed to get UI debug window snapshot", e);
             HttpResponse.sendJson(out, "{\"error\": \"" + e.getMessage() + "\"}");
             return true;
         }

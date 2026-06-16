@@ -953,6 +953,66 @@ public class PerformanceMonitor {
         }
         return root;
     }
+
+    public JSONObject getUiDebugWindow(long sampleMs) {
+        long clampedMs = Math.max(1000L, Math.min(10_000L, sampleMs));
+        JSONObject root = new JSONObject();
+        try {
+            root.put("timestamp", System.currentTimeMillis());
+            root.put("windowMs", clampedMs);
+
+            JSONObject foreground = readForegroundActivity();
+            root.put("foreground", foreground);
+            String pkg = foreground.optString("packageName", "");
+            if (pkg.isEmpty()) {
+                root.put("available", false);
+                root.put("reason", "no_foreground_package");
+                return root;
+            }
+
+            runShellCapture("dumpsys gfxinfo " + pkg + " reset >/dev/null 2>&1 || true");
+
+            com.overdrive.app.surveillance.GpuSurveillancePipeline pipe =
+                com.overdrive.app.daemon.CameraDaemon.getGpuPipeline();
+            int startCameraFrames = 0;
+            if (pipe != null && pipe.getCamera() != null) {
+                startCameraFrames = pipe.getCamera().getFrameCount();
+            }
+
+            try { Thread.sleep(clampedMs); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+
+            JSONObject gfx = readForegroundGfxInfo(pkg);
+            root.put("gfxinfo", gfx);
+            if (gfx.has("totalFrames")) {
+                double totalFrames = gfx.optDouble("totalFrames", 0.0);
+                root.put("uiFpsEstimated", roundValue(totalFrames * 1000.0 / clampedMs));
+            }
+
+            root.put("surfaceflingerCpu", roundValue(readTopCpuForProcess("surfaceflinger")));
+
+            JSONObject pipeline = new JSONObject();
+            pipeline.put("running", pipe != null && pipe.isRunning());
+            pipeline.put("purpose", pipe != null ? pipe.getPipelinePurposeName() : "IDLE");
+            pipeline.put("fullPipelineReady", pipe != null && pipe.isFullPipelineReady());
+            pipeline.put("recorderRenderActive", pipe != null && pipe.isRecorderRenderActive());
+            if (pipe != null && pipe.getCamera() != null) {
+                int endCameraFrames = pipe.getCamera().getFrameCount();
+                pipeline.put("cameraFramesStart", startCameraFrames);
+                pipeline.put("cameraFramesEnd", endCameraFrames);
+                pipeline.put("cameraFramesDelta", endCameraFrames - startCameraFrames);
+                pipeline.put("cameraFpsEstimated", roundValue((endCameraFrames - startCameraFrames) * 1000.0 / clampedMs));
+                pipeline.put("cameraFpsActual", roundValue(pipe.getCamera().getMeasuredFps()));
+            }
+            root.put("pipeline", pipeline);
+            root.put("available", true);
+        } catch (Exception e) {
+            try {
+                root.put("available", false);
+                root.put("error", e.getMessage());
+            } catch (Exception ignored) {}
+        }
+        return root;
+    }
     
     public JSONArray getHistoryAsJson() {
         JSONArray array = new JSONArray();
@@ -1056,6 +1116,17 @@ public class PerformanceMonitor {
                 }
             }
             p.waitFor(3, TimeUnit.SECONDS);
+            double totalFrames = out.optDouble("totalFrames", -1.0);
+            if (totalFrames == 0.0) {
+                out.put("hasFrameSamples", false);
+                out.put("reason", "no_recent_frames");
+                out.remove("p50Ms");
+                out.remove("p90Ms");
+                out.remove("p95Ms");
+                out.remove("p99Ms");
+            } else if (totalFrames > 0.0) {
+                out.put("hasFrameSamples", true);
+            }
             out.put("available", out.has("totalFrames") || out.has("jankyFrames") || out.has("p90Ms"));
         } catch (Exception e) {
             try {
@@ -1088,6 +1159,24 @@ public class PerformanceMonitor {
             if (p != null) p.destroy();
         }
         return 0.0;
+    }
+
+    private String runShellCapture(String command) throws Exception {
+        java.lang.Process p = null;
+        try {
+            p = new ProcessBuilder("sh", "-c", command).redirectErrorStream(true).start();
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    sb.append(line).append('\n');
+                }
+            }
+            p.waitFor(3, TimeUnit.SECONDS);
+            return sb.toString();
+        } finally {
+            if (p != null) p.destroy();
+        }
     }
 
     private double extractFirstNumber(String text) {

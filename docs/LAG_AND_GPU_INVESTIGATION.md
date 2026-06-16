@@ -73,6 +73,7 @@ Another focused runtime playbook now exists at:
 There is now also an on-demand render/jank snapshot:
 
 - `GET /api/performance/ui-debug`
+- `GET /api/performance/ui-debug-window?ms=2000`
 
 It is intentionally **not** part of the 1 Hz base sampler. It runs only on
 demand and reports:
@@ -88,6 +89,19 @@ demand and reports:
   - `pipelinePurpose`
   - `fullPipelineReady`
   - `recorderRenderActive`
+
+The windowed variant additionally reports:
+
+- `windowMs`
+- `uiFpsEstimated`
+- camera frame delta / estimated camera FPS over the same window
+
+Important interpretation:
+
+- if `gfxinfo.totalFrames == 0`, Android may emit sentinel percentile values on
+  raw `dumpsys gfxinfo`; OverDrive now marks this explicitly as:
+  - `hasFrameSamples=false`
+  - `reason="no_recent_frames"`
 
 Use this when the question is not "is the camera pipeline hot?" but
 "is the foreground UI actually janking right now?"
