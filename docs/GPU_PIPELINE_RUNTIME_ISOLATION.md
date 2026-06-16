@@ -517,6 +517,101 @@ interpreting the state payload.
 
 ---
 
+## 8. Idle daemon lag finding: `StorageCleanupAsync` dominates parked-idle CPU
+
+After the ACC override landed, we finally got a clean daemon-idle sample:
+
+- simulated `ACC ON`
+- `recording.mode = NONE`
+- `pipelinePurpose = IDLE`
+- `isRecording = false`
+
+In that state, the 5-second thread-delta sample showed:
+
+| Thread | CPU delta over 5s |
+|---|---:|
+| `StorageCleanupA` (`StorageCleanupAsync`) | `992 ticks` |
+| `HeapTaskDaemon` | `57 ticks` |
+| `BydDataPoll` | `4 ticks` |
+| `GearPoll` | `3 ticks` |
+
+This is the strongest parked-idle daemon finding so far:
+
+> the main steady background CPU consumer was **storage cleanup**, not the
+> camera/blind-spot path and not the lightweight telemetry pollers.
+
+### Why cleanup stays busy
+
+Live storage state on the car:
+
+| Metric | Value |
+|---|---:|
+| recordings total | `64.1 GB` |
+| recordings cap | `15.3 GB` |
+| free space | `6.1 GB` |
+
+And the actual file mix inside `/storage/C49E-18FF/Overdrive/recordings`:
+
+| Type | Count | Approx bytes |
+|---|---:|---:|
+| `cam_*.mp4` | `173` | `4,513,471,959` |
+| `dvr_*.mp4` | `1709` | `49,763,031,422` |
+
+### Root cause in code
+
+`StorageManager` size accounting already treats `dvr_*.mp4` as part of the
+recordings category through `auxiliaryPrefixesForCategory("recordings")`.
+
+But the main reaper loop in `ensureSpace("recordings", ...)` was still filtering
+anchors with:
+
+- `name.startsWith("cam")`
+
+instead of the category-aware helper that also accepts `dvr_`.
+
+That means:
+
+1. cleanup sees the recordings dir as massively over limit
+2. async cleanup wakes repeatedly
+3. but the biggest class of files (`dvr_*.mp4`) is not eligible for deletion
+4. so cleanup burns CPU / I/O without converging
+
+### Fix prepared in repo
+
+The repo now has a fix that makes the recordings cleanup path treat `dvr_*.mp4`
+as real recordings for:
+
+- candidate selection
+- file counting
+
+Commit:
+
+- `0bd40ed` `fix(storage): reap dvr recordings in retention cleanup`
+
+### Important deployment note
+
+That fix is logically correct, but deploying it will allow the cleaner to begin
+deleting old `dvr_*.mp4` files until the recordings directory converges toward
+the configured cap.
+
+Treat that as an intentional retention-policy change on the live car, not a
+purely observational debug patch.
+
+### Smaller safe companion fix
+
+We also found and fixed a lower-risk inconsistency:
+
+- `PerformanceMonitor` was designed as on-demand
+- but `CameraDaemon` still started it unconditionally at daemon boot
+
+Commit:
+
+- `00b6e4c` `fix(debug): keep performance monitor on-demand`
+
+That fix was deployed first because it carries no retention / deletion risk.
+
+---
+
 ## 6. What is currently visible as the lagging cause
 
 The live runtime picture is now:
