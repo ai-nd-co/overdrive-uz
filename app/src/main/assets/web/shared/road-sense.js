@@ -129,7 +129,7 @@ BYD.roadSense = {
                 if (typeof bs.rearFov === 'number') c.bsRearFov = this._clamp(bs.rearFov, 1.0, 2.2);
                 if (typeof bs.sideFov === 'number') c.bsSideFov = this._clamp(bs.sideFov, 1.0, 2.2);
                 if (typeof bs.yaw === 'number') c.bsYaw = this._clamp(bs.yaw, 0, 1.4);
-                if (typeof bs.roll === 'number') c.bsRoll = this._clamp(bs.roll, -0.4, 0.4);
+                if (typeof bs.roll === 'number') c.bsRoll = this._clamp(bs.roll, -1.0, 1.0);
                 if (typeof bs.pitch === 'number') c.bsPitch = this._clamp(bs.pitch, -0.4, 0.4);
                 if (typeof bs.feather === 'number') c.bsFeather = this._clamp(bs.feather, 0, 1.0);
                 if (typeof bs.projExp === 'number') c.bsProjExp = this._clamp(bs.projExp, 0.4, 1.6);
