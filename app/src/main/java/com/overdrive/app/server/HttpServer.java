@@ -858,6 +858,18 @@ public class HttpServer {
         status.put("available", TcpCommandServer.getAvailableCameras());
         status.put("battery", BatteryMonitor.getBatteryInfo());
         status.put("acc", AccMonitor.isAccOn());
+        JSONObject accDebugOverride = new JSONObject();
+        boolean accDebugActive = AccMonitor.isDebugAccOverrideActive();
+        accDebugOverride.put("active", accDebugActive);
+        if (accDebugActive) {
+            Boolean overrideAccOn = AccMonitor.getDebugAccOverrideAccOn();
+            accDebugOverride.put("accOn", overrideAccOn != null && overrideAccOn);
+            accDebugOverride.put("remainingMs", AccMonitor.getDebugAccOverrideRemainingMs());
+            if (AccMonitor.getDebugAccOverrideSource() != null) {
+                accDebugOverride.put("source", AccMonitor.getDebugAccOverrideSource());
+            }
+        }
+        status.put("accDebugOverride", accDebugOverride);
         
         // Safe zone status (so UI can show suppressed state)
         com.overdrive.app.surveillance.SafeLocationManager safeMgr =

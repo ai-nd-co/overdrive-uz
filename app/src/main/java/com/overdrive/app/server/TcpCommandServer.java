@@ -288,10 +288,21 @@ public class TcpCommandServer {
 
             case "setAccState":
                 boolean accOff = cmd.optBoolean("accOff", false);
-                CameraDaemon.onAccStateChanged(accOff);
+                long ttlMs = cmd.has("ttlMs") ? cmd.optLong("ttlMs", 120000L) : 120000L;
+                CameraDaemon.simulateAccStateForDebug(accOff, ttlMs);
                 response.put("status", "ok");
                 response.put("accOff", accOff);
+                response.put("ttlMs", ttlMs);
+                response.put("debugOverrideActive",
+                    com.overdrive.app.monitor.AccMonitor.isDebugAccOverrideActive());
                 response.put("surveillance", CameraDaemon.getSurveillanceStatus());
+                break;
+
+            case "clearAccOverride":
+                CameraDaemon.clearDebugAccOverride();
+                response.put("status", "ok");
+                response.put("debugOverrideActive",
+                    com.overdrive.app.monitor.AccMonitor.isDebugAccOverrideActive());
                 break;
             
             // ==================== RECORDING MODE COMMANDS ====================

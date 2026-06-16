@@ -374,6 +374,147 @@ Use that to answer:
 Do **not** assume the system will stay in that simulated state for minutes
 unless we add a dedicated debug override in code.
 
+### Follow-up: debug override implemented and validated
+
+The repo now contains that dedicated override.
+
+#### Command surface
+
+```bash
+# Default temporary override (120s) + forced redispatch
+printf '{"cmd":"setAccState","accOff":false}\n' | nc 127.0.0.1 19876
+
+# Optional custom TTL
+printf '{"cmd":"setAccState","accOff":false,"ttlMs":180000}\n' | nc 127.0.0.1 19876
+
+# Clear immediately and return to hardware truth
+printf '{"cmd":"clearAccOverride"}\n' | nc 127.0.0.1 19876
+```
+
+#### Runtime visibility
+
+`/status` now reports:
+
+```json
+"accDebugOverride": {
+  "active": true,
+  "accOn": true,
+  "remainingMs": 109827,
+  "source": "tcp:setAccState"
+}
+```
+
+This makes it obvious whether the daemon is still in the simulated state or has
+returned to real hardware truth.
+
+#### What changed in behavior
+
+- `RecordingModeManager.queryAccStateFromHardware()` now respects the temporary
+  debug override instead of immediately writing the physical ACC-OFF state back
+  into `AccMonitor`
+- `AccMonitor.probeAccState()` also respects the same override, so daemon-side
+  watchdogs and recovery probes no longer undo the simulation from another path
+- the TCP `setAccState` command forces redispatch even when
+  `lastDispatchedAccIsOff` would otherwise treat the target state as a duplicate
+
+#### Live validation (real car, physical ACC still OFF)
+
+After a plain simulated ACC ON and a 70-second wait:
+
+| Signal | Live value |
+|---|---|
+| `/status.acc` | `true` |
+| `/status.recordingStatus.accOn` | `true` |
+| `pipelineRunning` | `true` |
+| `pipelinePurpose` | `FULL` |
+| `fullPipelineReady` | `true` |
+| `recorderRenderActive` | `true` |
+| override remaining | ~44s at the 70s sample |
+
+This proves the simulated ACC-ON state now stays in effect long enough for
+real soak measurements.
+
+#### Immediate post-clear validation
+
+After:
+
+```bash
+printf '{"cmd":"clearAccOverride"}\n' | nc 127.0.0.1 19876
+```
+
+and a short wait, the car returned to:
+
+- `acc=false`
+- `recordingStatus.accOn=false`
+- `pipelinePurpose=IDLE`
+- GPU clock `320 MHz`
+
+So the override does not wedge the daemon into a fake forever-ON state.
+
+---
+
+## 7. Sustained simulated ACC-ON measurements (June 16, 2026)
+
+With the new temporary override active and the real car still parked:
+
+### ACC ON only
+
+| Metric | Live value |
+|---|---|
+| `pipelinePurpose` | `FULL` |
+| `recorderRenderActive` | `true` |
+| `cpu.app` | `153.9` |
+| `gpu.freqMhz` | `465` |
+| `gpu.usage` | `71.5` (`frequency-ratio`) |
+| `ui foreground` | `ru.yandex.yandexnavi` |
+| `gfxinfo.hasFrameSamples` | `false` |
+
+Interpretation:
+
+- the simulated ACC-ON path does keep the full OverDrive pipeline hot
+- daemon CPU remains materially elevated
+- in the sampled 2-second window, Yandex did **not** produce foreground UI
+  frame samples, so this snapshot cannot yet prove foreground-app jank
+
+### ACC ON + blind-spot debug preview visible
+
+Blind-spot state reported:
+
+```json
+{
+  "enabled": true,
+  "running": true,
+  "visible": true,
+  "laneArmed": true,
+  "renderingActive": false,
+  "pipelinePurpose": "FULL",
+  "recorderRenderActive": true,
+  "triggerSource": "debug"
+}
+```
+
+And the matching sample was:
+
+| Metric | ACC ON only | ACC ON + BS preview |
+|---|---:|---:|
+| `cpu.app` | `153.9` | `164.3` |
+| `gpu.freqMhz` | `465` | `465` |
+| `gpu.usage` | `71.5` | `71.5` |
+
+### Important note
+
+The visible blind-spot preview did **not** materially increase the already-hot
+full-pipeline sample in this run.
+
+However, there is a follow-up inconsistency worth auditing:
+
+> `visible=true` and `laneArmed=true`, but `renderingActive=false`
+
+That suggests `renderingActive` may currently mean
+"extra PASS 1C blind-spot work is active" rather than
+"the user can see the native blind-spot card". Keep that in mind when
+interpreting the state payload.
+
 ---
 
 ## 6. What is currently visible as the lagging cause

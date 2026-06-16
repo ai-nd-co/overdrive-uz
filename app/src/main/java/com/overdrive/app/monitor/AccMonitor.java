@@ -16,6 +16,9 @@ import com.overdrive.app.daemon.CameraDaemon;
  */
 public class AccMonitor {
 
+    private static final long DEFAULT_DEBUG_OVERRIDE_MS = 120_000L;
+    private static final long MAX_DEBUG_OVERRIDE_MS = 10 * 60_000L;
+
     // Power levels from BYDAutoBodyworkDevice (same as AccSentryDaemon)
     private static final int POWER_LEVEL_OFF = 0;
     private static final int POWER_LEVEL_ACC = 1;
@@ -33,6 +36,13 @@ public class AccMonitor {
     // the recording pipeline can't tell that apart from a real ACC OFF, so
     // it stays unrecorded for the rest of the drive.
     private static volatile boolean accOnAuthoritative = false;
+
+    // Temporary debug override used for simulated ACC edges while the physical
+    // car is parked. When active, probe/read paths return this value instead of
+    // immediately trusting the hardware truth source.
+    private static volatile Boolean debugAccOverrideOn = null;
+    private static volatile long debugAccOverrideUntilMs = 0L;
+    private static volatile String debugAccOverrideSource = null;
 
     // Track the last sentinel state we logged (FAKE_OK=4, INVALID=255, or
     // out-of-range value), so we log only on transitions. Without this,
@@ -83,7 +93,8 @@ public class AccMonitor {
     }
 
     public static boolean isAccOn() {
-        return accOn;
+        Boolean override = getDebugAccOverrideAccOn();
+        return override != null ? override.booleanValue() : accOn;
     }
 
     public static boolean isInSentryMode() {
@@ -101,7 +112,53 @@ public class AccMonitor {
      * the HAL directly instead of trusting the default.
      */
     public static boolean isAccStateAuthoritative() {
-        return accOnAuthoritative;
+        return isDebugAccOverrideActive() || accOnAuthoritative;
+    }
+
+    public static synchronized void setDebugAccOverride(boolean isAccOn, long ttlMs, String source) {
+        long boundedTtl = ttlMs > 0 ? Math.min(ttlMs, MAX_DEBUG_OVERRIDE_MS) : DEFAULT_DEBUG_OVERRIDE_MS;
+        debugAccOverrideOn = isAccOn;
+        debugAccOverrideUntilMs = System.currentTimeMillis() + boundedTtl;
+        debugAccOverrideSource = (source == null || source.trim().isEmpty()) ? "debug" : source;
+        CameraDaemon.log("AccMonitor: debug ACC override set accOn=" + isAccOn
+            + " ttlMs=" + boundedTtl + " source=" + debugAccOverrideSource);
+    }
+
+    public static synchronized void clearDebugAccOverride(String reason) {
+        if (debugAccOverrideOn != null) {
+            CameraDaemon.log("AccMonitor: debug ACC override cleared"
+                + (reason != null && !reason.isEmpty() ? " (" + reason + ")" : ""));
+        }
+        debugAccOverrideOn = null;
+        debugAccOverrideUntilMs = 0L;
+        debugAccOverrideSource = null;
+    }
+
+    public static Boolean getDebugAccOverrideAccOn() {
+        Boolean value = debugAccOverrideOn;
+        if (value == null) return null;
+        long now = System.currentTimeMillis();
+        long until = debugAccOverrideUntilMs;
+        if (until > 0L && now > until) {
+            clearDebugAccOverride("expired");
+            return null;
+        }
+        return value;
+    }
+
+    public static boolean isDebugAccOverrideActive() {
+        return getDebugAccOverrideAccOn() != null;
+    }
+
+    public static long getDebugAccOverrideRemainingMs() {
+        if (!isDebugAccOverrideActive()) return 0L;
+        long remaining = debugAccOverrideUntilMs - System.currentTimeMillis();
+        return Math.max(0L, remaining);
+    }
+
+    public static String getDebugAccOverrideSource() {
+        if (!isDebugAccOverrideActive()) return null;
+        return debugAccOverrideSource;
     }
 
     /**
@@ -125,6 +182,10 @@ public class AccMonitor {
      * @return true if ACC is OFF (sentry mode should be active), false if ACC is ON or unknown
      */
     public static boolean probeAccState(android.content.Context context) {
+        Boolean debugOverride = getDebugAccOverrideAccOn();
+        if (debugOverride != null) {
+            return !debugOverride.booleanValue();
+        }
         resolveBodyworkReflection();
         if (!bodyworkReflectionResolved) {
             // Class genuinely missing on this firmware — safe default.

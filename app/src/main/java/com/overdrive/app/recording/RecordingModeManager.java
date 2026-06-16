@@ -2189,6 +2189,11 @@ public class RecordingModeManager {
      * reconnected device on the next tick automatically.
      */
     private boolean queryAccStateFromHardware() {
+        Boolean debugOverride = com.overdrive.app.monitor.AccMonitor.getDebugAccOverrideAccOn();
+        if (debugOverride != null) {
+            logger.debug("Using debug ACC override in RecordingModeManager: accOn=" + debugOverride);
+            return debugOverride.booleanValue();
+        }
         resolveBodyworkReflection();
         if (bodyworkReflectionResolved) {
             try {

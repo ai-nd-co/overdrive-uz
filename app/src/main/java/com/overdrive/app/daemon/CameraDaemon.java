@@ -3169,6 +3169,23 @@ public class CameraDaemon {
     // heartbeat threads.
     private static volatile Boolean lastDispatchedAccIsOff = null;
 
+    public static void simulateAccStateForDebug(boolean accIsOff, long ttlMs) {
+        boolean accOn = !accIsOff;
+        com.overdrive.app.monitor.AccMonitor.setDebugAccOverride(
+            accOn, ttlMs, "tcp:setAccState");
+        if (lastDispatchedAccIsOff != null
+                && lastDispatchedAccIsOff.booleanValue() == accIsOff) {
+            log("Debug ACC simulation forcing redispatch despite duplicate state "
+                + "(target=" + (accIsOff ? "OFF" : "ON") + ")");
+            lastDispatchedAccIsOff = null;
+        }
+        onAccStateChanged(accIsOff);
+    }
+
+    public static void clearDebugAccOverride() {
+        com.overdrive.app.monitor.AccMonitor.clearDebugAccOverride("tcp:clearAccOverride");
+    }
+
     public static void onAccStateChanged(boolean accIsOff) {
         // FIX (audit R1): drop redundant heartbeat re-dispatches. We still let
         // the very first dispatch through (lastDispatchedAccIsOff == null) and
