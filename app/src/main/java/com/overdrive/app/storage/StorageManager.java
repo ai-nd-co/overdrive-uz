@@ -332,6 +332,16 @@ public class StorageManager {
     private final Object surveillanceCleanupLock = new Object();
     private final Object proximityCleanupLock = new Object();
     private final Object tripsCleanupLock = new Object();
+    // Per-category single-flight guards for "storage over limit" cleanup.
+    // The cleanup locks above prevent concurrent mutation inside the actual
+    // reaper, but they still allow a pile-up of duplicate async/periodic
+    // cleanup jobs that wake, block, then immediately repeat the same expensive
+    // directory walk. These flags make over-limit protection single-flight per
+    // category: one queued/running task at a time.
+    private final AtomicBoolean recordingsCleanupInFlight = new AtomicBoolean(false);
+    private final AtomicBoolean surveillanceCleanupInFlight = new AtomicBoolean(false);
+    private final AtomicBoolean proximityCleanupInFlight = new AtomicBoolean(false);
+    private final AtomicBoolean tripsCleanupInFlight = new AtomicBoolean(false);
     // FIX (audit R8, LOW): serialize peer setStorageType calls so concurrent
     // HTTP threads don't interleave field writes / setOutputDir push /
     // stopRecording / saveConfig. setRecordingsStorageType, setSurveillanceStorageType,
@@ -349,6 +359,55 @@ public class StorageManager {
             case "proximity":   return proximityCleanupLock;
             case "trips":       return tripsCleanupLock;
             default:            return recordingsCleanupLock;
+        }
+    }
+
+    private AtomicBoolean inFlightFlagForCategory(String category) {
+        switch (category) {
+            case "recordings":  return recordingsCleanupInFlight;
+            case "surveillance": return surveillanceCleanupInFlight;
+            case "proximity":   return proximityCleanupInFlight;
+            case "trips":       return tripsCleanupInFlight;
+            default:            return recordingsCleanupInFlight;
+        }
+    }
+
+    private boolean tryBeginCategoryCleanup(String category, String source) {
+        AtomicBoolean flag = inFlightFlagForCategory(category);
+        if (!flag.compareAndSet(false, true)) {
+            logDebug("Skip " + source + " cleanup for " + category
+                + " — already queued/running");
+            return false;
+        }
+        return true;
+    }
+
+    private void endCategoryCleanup(String category) {
+        inFlightFlagForCategory(category).set(false);
+    }
+
+    private void enqueueCategoryCleanup(String category, String source, Runnable task) {
+        if (!tryBeginCategoryCleanup(category, source)) return;
+        try {
+            asyncCleanupExecutor.execute(() -> {
+                try {
+                    task.run();
+                } finally {
+                    endCategoryCleanup(category);
+                }
+            });
+        } catch (Throwable t) {
+            endCategoryCleanup(category);
+            throw t;
+        }
+    }
+
+    private void runCategoryCleanupNow(String category, String source, Runnable task) {
+        if (!tryBeginCategoryCleanup(category, source)) return;
+        try {
+            task.run();
+        } finally {
+            endCategoryCleanup(category);
         }
     }
     
@@ -462,10 +521,14 @@ public class StorageManager {
         asyncCleanupExecutor.execute(() -> {
             try {
                 sweepOrphanTempFiles();
-                ensureRecordingsSpace(0);
-                ensureSurveillanceSpace(0);
-                ensureProximitySpace(0);
-                ensureTripsSpace(0);
+                runCategoryCleanupNow("recordings", "startup-reap",
+                    () -> ensureRecordingsSpace(0));
+                runCategoryCleanupNow("surveillance", "startup-reap",
+                    () -> ensureSurveillanceSpace(0));
+                runCategoryCleanupNow("proximity", "startup-reap",
+                    () -> ensureProximitySpace(0));
+                runCategoryCleanupNow("trips", "startup-reap",
+                    () -> ensureTripsSpace(0));
             } catch (Exception e) {
                 logWarn("Startup reap failed: " + e.getMessage());
             }
@@ -3760,7 +3823,7 @@ public class StorageManager {
             return;
         }
 
-        asyncCleanupExecutor.execute(() -> {
+        enqueueCategoryCleanup("recordings", "file-saved", () -> {
             synchronized (recordingsCleanupLock) {
                 try {
                     // Make all files in directory readable
@@ -3818,7 +3881,7 @@ public class StorageManager {
             return;
         }
 
-        asyncCleanupExecutor.execute(() -> {
+        enqueueCategoryCleanup("surveillance", "file-saved", () -> {
             synchronized (surveillanceCleanupLock) {
                 try {
                     // Make all files in directory readable
@@ -3863,7 +3926,7 @@ public class StorageManager {
             return;
         }
 
-        asyncCleanupExecutor.execute(() -> {
+        enqueueCategoryCleanup("proximity", "file-saved", () -> {
             synchronized (proximityCleanupLock) {
                 try {
                     // Make all files in directory readable
@@ -3906,7 +3969,7 @@ public class StorageManager {
             return;
         }
 
-        asyncCleanupExecutor.execute(() -> {
+        enqueueCategoryCleanup("trips", "file-saved", () -> {
             synchronized (tripsCleanupLock) {
                 try {
                     // Make all files in directory readable
@@ -4196,35 +4259,41 @@ public class StorageManager {
                 // Each ensureXxxSpace self-acquires its category lock; the
                 // size readouts under the same monitor stay consistent with
                 // what ensureXxxSpace will operate on.
-                synchronized (recordingsCleanupLock) {
-                    long currentSize = getRecordingsSize();
-                    long limitBytes = recordingsLimitMb * 1024 * 1024;
-                    if (currentSize > limitBytes * 0.9) {  // 90% threshold
-                        logInfo("Periodic cleanup: recordings at " +
-                            formatSize(currentSize) + "/" + formatSize(limitBytes));
-                        ensureRecordingsSpace(50 * 1024 * 1024);  // Reserve 50MB
+                runCategoryCleanupNow("recordings", "periodic", () -> {
+                    synchronized (recordingsCleanupLock) {
+                        long currentSize = getRecordingsSize();
+                        long limitBytes = recordingsLimitMb * 1024 * 1024;
+                        if (currentSize > limitBytes * 0.9) {  // 90% threshold
+                            logInfo("Periodic cleanup: recordings at " +
+                                formatSize(currentSize) + "/" + formatSize(limitBytes));
+                            ensureRecordingsSpace(50 * 1024 * 1024);  // Reserve 50MB
+                        }
                     }
-                }
+                });
 
-                synchronized (surveillanceCleanupLock) {
-                    long currentSize = getSurveillanceSize();
-                    long limitBytes = surveillanceLimitMb * 1024 * 1024;
-                    if (currentSize > limitBytes * 0.9) {  // 90% threshold
-                        logInfo("Periodic cleanup: surveillance at " +
-                            formatSize(currentSize) + "/" + formatSize(limitBytes));
-                        ensureSurveillanceSpace(50 * 1024 * 1024);  // Reserve 50MB
+                runCategoryCleanupNow("surveillance", "periodic", () -> {
+                    synchronized (surveillanceCleanupLock) {
+                        long currentSize = getSurveillanceSize();
+                        long limitBytes = surveillanceLimitMb * 1024 * 1024;
+                        if (currentSize > limitBytes * 0.9) {  // 90% threshold
+                            logInfo("Periodic cleanup: surveillance at " +
+                                formatSize(currentSize) + "/" + formatSize(limitBytes));
+                            ensureSurveillanceSpace(50 * 1024 * 1024);  // Reserve 50MB
+                        }
                     }
-                }
+                });
 
-                synchronized (tripsCleanupLock) {
-                    long currentSize = getTripsSize();
-                    long limitBytes = tripsLimitMb * 1024 * 1024;
-                    if (currentSize > limitBytes * 0.9) {  // 90% threshold
-                        logInfo("Periodic cleanup: trips at " +
-                            formatSize(currentSize) + "/" + formatSize(limitBytes));
-                        ensureTripsSpace(50 * 1024 * 1024);  // Reserve 50MB
+                runCategoryCleanupNow("trips", "periodic", () -> {
+                    synchronized (tripsCleanupLock) {
+                        long currentSize = getTripsSize();
+                        long limitBytes = tripsLimitMb * 1024 * 1024;
+                        if (currentSize > limitBytes * 0.9) {  // 90% threshold
+                            logInfo("Periodic cleanup: trips at " +
+                                formatSize(currentSize) + "/" + formatSize(limitBytes));
+                            ensureTripsSpace(50 * 1024 * 1024);  // Reserve 50MB
+                        }
                     }
-                }
+                });
             } catch (Exception e) {
                 logWarn("Periodic cleanup error: " + e.getMessage());
             }
@@ -4259,13 +4328,15 @@ public class StorageManager {
         // (reentrant) lock and re-check the encoder gate.
         if (toRun.contains(DEFERRED_RECORDINGS)) {
             try {
-                synchronized (recordingsCleanupLock) {
-                    long limitBytes = recordingsLimitMb * 1024 * 1024;
-                    if (getRecordingsSize() > limitBytes) {
-                        ensureSpace("recordings", getReapableDirs("recordings"), recordingsDir,
-                            namePrefixForCategory("recordings"), limitBytes, 0);
+                runCategoryCleanupNow("recordings", "deferred-drain", () -> {
+                    synchronized (recordingsCleanupLock) {
+                        long limitBytes = recordingsLimitMb * 1024 * 1024;
+                        if (getRecordingsSize() > limitBytes) {
+                            ensureSpace("recordings", getReapableDirs("recordings"), recordingsDir,
+                                namePrefixForCategory("recordings"), limitBytes, 0);
+                        }
                     }
-                }
+                });
             } catch (Exception e) {
                 logWarn("Deferred recordings cleanup error: " + e.getMessage());
                 deferredCleanupDirs.add(DEFERRED_RECORDINGS);
@@ -4273,13 +4344,15 @@ public class StorageManager {
         }
         if (toRun.contains(DEFERRED_SURVEILLANCE)) {
             try {
-                synchronized (surveillanceCleanupLock) {
-                    long limitBytes = surveillanceLimitMb * 1024 * 1024;
-                    if (getSurveillanceSize() > limitBytes) {
-                        ensureSpace("surveillance", getReapableDirs("surveillance"), surveillanceDir,
-                            namePrefixForCategory("surveillance"), limitBytes, 0);
+                runCategoryCleanupNow("surveillance", "deferred-drain", () -> {
+                    synchronized (surveillanceCleanupLock) {
+                        long limitBytes = surveillanceLimitMb * 1024 * 1024;
+                        if (getSurveillanceSize() > limitBytes) {
+                            ensureSpace("surveillance", getReapableDirs("surveillance"), surveillanceDir,
+                                namePrefixForCategory("surveillance"), limitBytes, 0);
+                        }
                     }
-                }
+                });
             } catch (Exception e) {
                 logWarn("Deferred surveillance cleanup error: " + e.getMessage());
                 deferredCleanupDirs.add(DEFERRED_SURVEILLANCE);
@@ -4287,13 +4360,15 @@ public class StorageManager {
         }
         if (toRun.contains(DEFERRED_PROXIMITY)) {
             try {
-                synchronized (proximityCleanupLock) {
-                    long limitBytes = proximityLimitMb * 1024 * 1024;
-                    if (getProximitySize() > limitBytes) {
-                        ensureSpace("proximity", getReapableDirs("proximity"), proximityDir,
-                            namePrefixForCategory("proximity"), limitBytes, 0);
+                runCategoryCleanupNow("proximity", "deferred-drain", () -> {
+                    synchronized (proximityCleanupLock) {
+                        long limitBytes = proximityLimitMb * 1024 * 1024;
+                        if (getProximitySize() > limitBytes) {
+                            ensureSpace("proximity", getReapableDirs("proximity"), proximityDir,
+                                namePrefixForCategory("proximity"), limitBytes, 0);
+                        }
                     }
-                }
+                });
             } catch (Exception e) {
                 logWarn("Deferred proximity cleanup error: " + e.getMessage());
                 deferredCleanupDirs.add(DEFERRED_PROXIMITY);
@@ -4301,13 +4376,15 @@ public class StorageManager {
         }
         if (toRun.contains(DEFERRED_TRIPS)) {
             try {
-                synchronized (tripsCleanupLock) {
-                    long limitBytes = tripsLimitMb * 1024 * 1024;
-                    if (getTripsSize() > limitBytes) {
-                        ensureSpace("trips", getReapableDirs("trips"), tripsDir,
-                            namePrefixForCategory("trips"), limitBytes, 0);
+                runCategoryCleanupNow("trips", "deferred-drain", () -> {
+                    synchronized (tripsCleanupLock) {
+                        long limitBytes = tripsLimitMb * 1024 * 1024;
+                        if (getTripsSize() > limitBytes) {
+                            ensureSpace("trips", getReapableDirs("trips"), tripsDir,
+                                namePrefixForCategory("trips"), limitBytes, 0);
+                        }
                     }
-                }
+                });
             } catch (Exception e) {
                 logWarn("Deferred trips cleanup error: " + e.getMessage());
                 deferredCleanupDirs.add(DEFERRED_TRIPS);
