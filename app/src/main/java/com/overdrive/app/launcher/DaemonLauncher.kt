@@ -205,7 +205,12 @@ class DaemonLauncher(
                 "",
                 "resolve_apk_path() {",
                 "  APK_PATH=\"\$(pm path com.overdrive.app 2>/dev/null | head -n 1 | sed 's/^package://')\"",
-                "  if [ -z \"\$APK_PATH\" ]; then APK_PATH=\"\$APK_PATH_FALLBACK\"; fi",
+                // Fall back to the (generation-time-correct) hardcoded path not just when
+                // pm-path resolution is empty, but also when it resolves to a non-existent
+                // file. This survives the historical echo-escaping bug where the
+                // `$(pm path ...)` substitution was written literally as `\$(...)` and never
+                // expanded — a non-empty-but-bogus APK_PATH used to brick the watchdog.
+                "  if [ -z \"\$APK_PATH\" ] || [ ! -f \"\$APK_PATH\" ]; then APK_PATH=\"\$APK_PATH_FALLBACK\"; fi",
                 "}",
                 "",
                 "/system/bin/device_config put activity_manager max_phantom_processes 2147483647 > /dev/null 2>&1",
@@ -308,7 +313,12 @@ class DaemonLauncher(
                 "",
                 "resolve_apk_path() {",
                 "  APK_PATH=\"\$(pm path com.overdrive.app 2>/dev/null | head -n 1 | sed 's/^package://')\"",
-                "  if [ -z \"\$APK_PATH\" ]; then APK_PATH=\"\$APK_PATH_FALLBACK\"; fi",
+                // Fall back to the (generation-time-correct) hardcoded path not just when
+                // pm-path resolution is empty, but also when it resolves to a non-existent
+                // file. This survives the historical echo-escaping bug where the
+                // `$(pm path ...)` substitution was written literally as `\$(...)` and never
+                // expanded — a non-empty-but-bogus APK_PATH used to brick the watchdog.
+                "  if [ -z \"\$APK_PATH\" ] || [ ! -f \"\$APK_PATH\" ]; then APK_PATH=\"\$APK_PATH_FALLBACK\"; fi",
                 "}",
                 "",
                 "while true; do",
@@ -402,7 +412,12 @@ class DaemonLauncher(
                 "HEALTHY_UPTIME_SEC=300",
                 "resolve_runtime_paths() {",
                 "  APK_PATH=\"\$(pm path com.overdrive.app 2>/dev/null | head -n 1 | sed 's/^package://')\"",
-                "  if [ -z \"\$APK_PATH\" ]; then APK_PATH=\"\$APK_PATH_FALLBACK\"; fi",
+                // Fall back to the (generation-time-correct) hardcoded path not just when
+                // pm-path resolution is empty, but also when it resolves to a non-existent
+                // file. This survives the historical echo-escaping bug where the
+                // `$(pm path ...)` substitution was written literally as `\$(...)` and never
+                // expanded — a non-empty-but-bogus APK_PATH used to brick the watchdog.
+                "  if [ -z \"\$APK_PATH\" ] || [ ! -f \"\$APK_PATH\" ]; then APK_PATH=\"\$APK_PATH_FALLBACK\"; fi",
                 "  if [ -n \"\$APK_PATH\" ]; then",
                 "    NATIVE_LIB_DIR=\"\$(dirname \"\$APK_PATH\")/lib/arm64\"",
                 "  fi",
