@@ -61,8 +61,7 @@ public class SentryDaemon {
     // Singleton lock - mirrors CameraDaemon / AccSentryDaemon so duplicate
     // launch races from boot + health-check + UI cannot stack extra daemons.
     private static final String LOCK_FILE = "/data/local/tmp/sentry_daemon.lock";
-    private static java.io.RandomAccessFile lockFileHandle;
-    private static java.nio.channels.FileLock fileLock;
+    private static DaemonSingletonLock singletonLock;
     
     public static void main(String[] args) {
         int myUid = android.os.Process.myUid();
@@ -791,26 +790,15 @@ public class SentryDaemon {
 
     private static boolean acquireSingletonLock() {
         try {
-            java.io.File lockFileObj = new java.io.File(LOCK_FILE);
-            lockFileHandle = new java.io.RandomAccessFile(lockFileObj, "rw");
-            java.nio.channels.FileChannel channel = lockFileHandle.getChannel();
-
-            fileLock = channel.tryLock();
-            if (fileLock == null) {
-                try { lockFileHandle.close(); } catch (Exception ignored) {}
+            singletonLock = DaemonSingletonLock.acquire(LOCK_FILE, android.os.Process.myPid());
+            if (singletonLock == null) {
                 return false;
             }
-
-            lockFileHandle.setLength(0);
-            lockFileHandle.writeBytes(String.valueOf(android.os.Process.myPid()));
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
                 releaseSingletonLock();
             }, "SentryDaemonLockCleanup"));
             log("Acquired singleton lock (PID: " + android.os.Process.myPid() + ")");
             return true;
-        } catch (java.nio.channels.OverlappingFileLockException e) {
-            log("Singleton lock already held by this process");
-            return false;
         } catch (Exception e) {
             log("Failed to acquire singleton lock: " + e.getMessage());
             return false;
@@ -819,15 +807,10 @@ public class SentryDaemon {
 
     private static void releaseSingletonLock() {
         try {
-            if (fileLock != null) {
-                fileLock.release();
-                fileLock = null;
+            if (singletonLock != null) {
+                singletonLock.release();
+                singletonLock = null;
             }
-            if (lockFileHandle != null) {
-                lockFileHandle.close();
-                lockFileHandle = null;
-            }
-            new java.io.File(LOCK_FILE).delete();
         } catch (Exception e) {
             log("Error releasing singleton lock: " + e.getMessage());
         }

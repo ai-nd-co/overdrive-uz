@@ -109,7 +109,9 @@ From `GpuSurveillancePipeline.startRecording` (~`:2361`) and `RecordingModeManag
 ## 7. To make it do what you want
 
 1. **Set mode = CONTINUOUS** (not DRIVE_MODE) so it records while parked with the engine on, not just while in gear.
-2. **Run a build that includes the CPU cold-start fix** (§5) so the 360 records on boot without a manual toggle.
+2. **Use `recordingEngine=GPU` for now.** The CPU cold-start fix (§5) is in repo, but a *separate* live
+   CPU runtime bug still wedges recording at `isRecording=false` / ~2.2 fps on the car (see §8). Until that
+   is fixed, GPU is the only engine that reliably records. CPU is the eventual lag fix, not a working one today.
 3. **Set OEM Dashcam mode = smart/continuous** to record the 5th (windshield) camera as `dvr_*.mp4`.
 4. **Keep the indexer correlation fix** (§4) so surveillance-time forward DVR clips stay under Sentry instead of being hidden in Normal.
 
