@@ -68,6 +68,30 @@ Another focused runtime playbook now exists at:
 
 - `docs/GPU_PIPELINE_RUNTIME_ISOLATION.md`
 
+### New diagnostic added (June 2026)
+
+There is now also an on-demand render/jank snapshot:
+
+- `GET /api/performance/ui-debug`
+
+It is intentionally **not** part of the 1 Hz base sampler. It runs only on
+demand and reports:
+
+- current foreground package/activity
+- `dumpsys gfxinfo <foreground-package>` summary:
+  - total frames
+  - janky frames / jank %
+  - 50/90/95/99th percentile frame times
+- `surfaceflinger` CPU from a one-shot `top`
+- current camera/pipeline state:
+  - `cameraFpsActual`
+  - `pipelinePurpose`
+  - `fullPipelineReady`
+  - `recorderRenderActive`
+
+Use this when the question is not "is the camera pipeline hot?" but
+"is the foreground UI actually janking right now?"
+
 ## Status update (2026-06-16, implementation follow-up)
 
 The repo now contains the first architectural fix for the blind-spot GPU path:

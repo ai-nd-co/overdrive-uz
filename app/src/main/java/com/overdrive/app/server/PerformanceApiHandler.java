@@ -88,6 +88,11 @@ public class PerformanceApiHandler {
         if (path.equals("/api/performance/discover") && method.equals("GET")) {
             return handleDiscover(out);
         }
+
+        // GET /api/performance/ui-debug - on-demand foreground app / jank / render snapshot
+        if (path.equals("/api/performance/ui-debug") && method.equals("GET")) {
+            return handleUiDebug(out);
+        }
         
         // GET /api/performance/parking-delta - Most recent completed park-and-return cycle.
         // Routed BEFORE the /soc prefix match below since both share the /soc-adjacent
@@ -183,6 +188,18 @@ public class PerformanceApiHandler {
             return true;
         } catch (Exception e) {
             logger.error("Failed to get full performance report", e);
+            HttpResponse.sendJson(out, "{\"error\": \"" + e.getMessage() + "\"}");
+            return true;
+        }
+    }
+
+    private static boolean handleUiDebug(OutputStream out) throws Exception {
+        try {
+            PerformanceMonitor monitor = PerformanceMonitor.getInstance();
+            HttpResponse.sendJson(out, monitor.getUiDebugSnapshot().toString());
+            return true;
+        } catch (Exception e) {
+            logger.error("Failed to get UI debug snapshot", e);
             HttpResponse.sendJson(out, "{\"error\": \"" + e.getMessage() + "\"}");
             return true;
         }

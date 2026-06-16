@@ -12,6 +12,7 @@ import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.FileReader;
+import java.io.InputStreamReader;
 import java.io.RandomAccessFile;
 import java.util.LinkedList;
 import java.util.concurrent.Executors;
@@ -916,6 +917,42 @@ public class PerformanceMonitor {
         }
         return snapshot.toJson();
     }
+
+    /**
+     * On-demand UI/render snapshot for "is the tablet actually lagging right now?"
+     * This is intentionally separate from the 1 Hz base sampler because it runs
+     * dumpsys/top probes that are useful for debugging but too heavy for always-on polling.
+     */
+    public JSONObject getUiDebugSnapshot() {
+        JSONObject root = new JSONObject();
+        try {
+            root.put("timestamp", System.currentTimeMillis());
+
+            JSONObject foreground = readForegroundActivity();
+            root.put("foreground", foreground);
+
+            JSONObject gfx = readForegroundGfxInfo(foreground.optString("packageName", ""));
+            root.put("gfxinfo", gfx);
+
+            root.put("surfaceflingerCpu", roundValue(readTopCpuForProcess("surfaceflinger")));
+
+            com.overdrive.app.surveillance.GpuSurveillancePipeline pipe =
+                com.overdrive.app.daemon.CameraDaemon.getGpuPipeline();
+            JSONObject pipeline = new JSONObject();
+            pipeline.put("running", pipe != null && pipe.isRunning());
+            pipeline.put("purpose", pipe != null ? pipe.getPipelinePurposeName() : "IDLE");
+            pipeline.put("fullPipelineReady", pipe != null && pipe.isFullPipelineReady());
+            pipeline.put("recorderRenderActive", pipe != null && pipe.isRecorderRenderActive());
+            if (pipe != null && pipe.getCamera() != null) {
+                pipeline.put("cameraFpsActual", roundValue(pipe.getCamera().getMeasuredFps()));
+                pipeline.put("cameraFrameCount", pipe.getCamera().getFrameCount());
+            }
+            root.put("pipeline", pipeline);
+        } catch (Exception e) {
+            try { root.put("error", e.getMessage()); } catch (Exception ignored) {}
+        }
+        return root;
+    }
     
     public JSONArray getHistoryAsJson() {
         JSONArray array = new JSONArray();
@@ -945,6 +982,131 @@ public class PerformanceMonitor {
     
     public boolean isRunning() {
         return isRunning;
+    }
+
+    private JSONObject readForegroundActivity() {
+        JSONObject out = new JSONObject();
+        java.lang.Process p = null;
+        try {
+            p = new ProcessBuilder("sh", "-c", "dumpsys activity activities").redirectErrorStream(true).start();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    String trimmed = line.trim();
+                    if (!trimmed.startsWith("mResumedActivity:") && !trimmed.startsWith("ResumedActivity:")) {
+                        continue;
+                    }
+                    int idx = trimmed.indexOf("u0 ");
+                    int end = trimmed.indexOf(" t");
+                    if (idx >= 0 && end > idx) {
+                        String component = trimmed.substring(idx + 3, end).trim();
+                        out.put("component", component);
+                        int slash = component.indexOf('/');
+                        if (slash > 0) {
+                            out.put("packageName", component.substring(0, slash));
+                            out.put("activityName", component.substring(slash + 1));
+                        }
+                        break;
+                    }
+                }
+            }
+            p.waitFor(3, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            try { out.put("error", e.getMessage()); } catch (Exception ignored) {}
+        } finally {
+            if (p != null) p.destroy();
+        }
+        return out;
+    }
+
+    private JSONObject readForegroundGfxInfo(String packageName) {
+        JSONObject out = new JSONObject();
+        java.lang.Process p = null;
+        try {
+            if (packageName == null || packageName.isEmpty()) {
+                out.put("available", false);
+                out.put("reason", "no_foreground_package");
+                return out;
+            }
+            out.put("packageName", packageName);
+            p = new ProcessBuilder("sh", "-c", "dumpsys gfxinfo " + packageName).redirectErrorStream(true).start();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    String trimmed = line.trim();
+                    if (trimmed.startsWith("Total frames rendered:")) {
+                        out.put("totalFrames", extractNumberAfterColon(trimmed));
+                    } else if (trimmed.startsWith("Janky frames:")) {
+                        out.put("jankyFrames", extractNumberAfterColon(trimmed));
+                        int pctStart = trimmed.indexOf('(');
+                        int pctEnd = trimmed.indexOf('%');
+                        if (pctStart >= 0 && pctEnd > pctStart) {
+                            String pct = trimmed.substring(pctStart + 1, pctEnd).replaceAll("[^0-9.]", "");
+                            if (!pct.isEmpty()) out.put("jankPercent", Double.parseDouble(pct));
+                        }
+                    } else if (trimmed.startsWith("50th percentile:")) {
+                        out.put("p50Ms", extractNumberAfterColon(trimmed));
+                    } else if (trimmed.startsWith("90th percentile:")) {
+                        out.put("p90Ms", extractNumberAfterColon(trimmed));
+                    } else if (trimmed.startsWith("95th percentile:")) {
+                        out.put("p95Ms", extractNumberAfterColon(trimmed));
+                    } else if (trimmed.startsWith("99th percentile:")) {
+                        out.put("p99Ms", extractNumberAfterColon(trimmed));
+                    }
+                }
+            }
+            p.waitFor(3, TimeUnit.SECONDS);
+            out.put("available", out.has("totalFrames") || out.has("jankyFrames") || out.has("p90Ms"));
+        } catch (Exception e) {
+            try {
+                out.put("available", false);
+                out.put("error", e.getMessage());
+            } catch (Exception ignored) {}
+        } finally {
+            if (p != null) p.destroy();
+        }
+        return out;
+    }
+
+    private double readTopCpuForProcess(String processName) {
+        java.lang.Process p = null;
+        try {
+            p = new ProcessBuilder("sh", "-c", "top -n 1 -b").redirectErrorStream(true).start();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (!line.contains(processName)) continue;
+                    String[] parts = line.trim().split("\\s+");
+                    if (parts.length >= 9) {
+                        return Double.parseDouble(parts[8]);
+                    }
+                }
+            }
+            p.waitFor(3, TimeUnit.SECONDS);
+        } catch (Exception ignored) {
+        } finally {
+            if (p != null) p.destroy();
+        }
+        return 0.0;
+    }
+
+    private double extractFirstNumber(String text) {
+        String scrub = text.replaceAll("[^0-9.]+", " ").trim();
+        if (scrub.isEmpty()) return 0.0;
+        String[] parts = scrub.split("\\s+");
+        return Double.parseDouble(parts[0]);
+    }
+
+    private double extractNumberAfterColon(String text) {
+        int idx = text.indexOf(':');
+        if (idx >= 0 && idx + 1 < text.length()) {
+            return extractFirstNumber(text.substring(idx + 1));
+        }
+        return extractFirstNumber(text);
+    }
+
+    private double roundValue(double value) {
+        return Math.round(value * 10.0) / 10.0;
     }
     
     // ==================== SNAPSHOT DATA CLASS ====================
