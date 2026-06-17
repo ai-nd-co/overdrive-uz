@@ -4470,6 +4470,9 @@ public class HardwareEventRecorderGpu {
                 long fileSize = file.length();
                 if (file.delete()) {
                     totalSize -= fileSize;
+                    // Drop any lock marker alongside the deleted segment so a
+                    // future same-named segment can't inherit a stale lock.
+                    com.overdrive.app.storage.RecordingLockMarker.unlock(file);
                     long sidecarBytes = deleteSegmentSidecars(file);
                     logger.info("Deleted old segment: " + file.getName() +
                             " (" + (fileSize / 1024) + " KB"

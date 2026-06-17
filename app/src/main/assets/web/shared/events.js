@@ -845,7 +845,14 @@ BYD.events = {
         const seq = (this._placeChipsSeq = (this._placeChipsSeq || 0) + 1);
         try {
             const params = [];
-            if (this.currentFilter !== 'all') params.push('type=' + this.currentFilter);
+            // Mirror loadRecordings(): LOCKED is an orthogonal narrowing, not
+            // a server "type". Sending type=locked here would scope the chip
+            // endpoint to a non-existent type and return an empty/wrong set.
+            if (this.currentFilter === 'locked') {
+                params.push('locked=true');
+            } else if (this.currentFilter !== 'all') {
+                params.push('type=' + this.currentFilter);
+            }
             if (this.selectedDate) params.push('date=' + this.selectedDate);
             if (this.actorFilter && this.actorFilter.class)     params.push('class=' + encodeURIComponent(this.actorFilter.class));
             if (this.actorFilter && this.actorFilter.severity)  params.push('severity=' + encodeURIComponent(this.actorFilter.severity));

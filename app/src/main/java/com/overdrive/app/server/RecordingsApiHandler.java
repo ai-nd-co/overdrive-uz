@@ -1213,13 +1213,18 @@ public class RecordingsApiHandler {
                 ? com.overdrive.app.storage.RecordingLockMarker.lock(file)
                 : com.overdrive.app.storage.RecordingLockMarker.unlock(file);
 
-        // Mirror into the index so the LOCKED filter reflects it immediately.
-        try {
-            com.overdrive.app.server.RecordingsIndex.getInstance()
-                    .setLocked(filename, lock);
-        } catch (Throwable ignored) {
-            // Index may be uninitialised; parse() re-derives from the marker
-            // on the next upsert/reconcile, so the column self-heals.
+        // Mirror into the index ONLY when the marker op actually succeeded.
+        // Mirroring on failure would let the DB column claim a lock state the
+        // on-disk truth doesn't have (e.g. column=locked but no marker → the
+        // reaper, which reads the marker, would still delete the clip).
+        if (ok) {
+            try {
+                com.overdrive.app.server.RecordingsIndex.getInstance()
+                        .setLocked(filename, lock);
+            } catch (Throwable ignored) {
+                // Index may be uninitialised; the next upsert re-derives the
+                // column from the marker via parse().
+            }
         }
 
         JSONObject response = new JSONObject();

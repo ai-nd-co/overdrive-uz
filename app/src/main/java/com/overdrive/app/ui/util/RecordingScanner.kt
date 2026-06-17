@@ -501,6 +501,9 @@ object RecordingScanner {
             val parent = recording.file.parentFile
             if (parent != null && parent.canRead()) {
                 val base = recording.file.name.removeSuffix(".mp4")
+                // Lock marker — drop it so a future identically-named clip
+                // can't inherit a stale lock when delete falls back to FS.
+                File(parent, recording.file.name + ".lock").let { if (it.exists()) it.delete() }
                 val heroSibling = File(parent, "$base.jpg")
                 if (heroSibling.exists()) heroSibling.delete()
                 // Anchor with "_a" — sibling segments share the timestamp
