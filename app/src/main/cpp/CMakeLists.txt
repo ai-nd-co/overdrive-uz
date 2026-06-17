@@ -130,10 +130,12 @@ else()
     message(STATUS "NEON not available for ${ANDROID_ABI}")
 endif()
 
-# ==================== pano_processor: precise math, no auto-vectorize ====================
-# The CPU dewarp does per-pixel float math + a data-dependent bilinear gather. The lib-wide
-# -O3 -ffast-math + NEON auto-vectorization miscompiles it (collapses the vertical sample,
-# producing column-constant stripes). The integer-indexed tile/overlay paths are unaffected.
-# Compile this one file with precise FP and vectorization off; cost is negligible (idle cores).
+# ==================== pano_processor: precise math (vectorization OK) ====================
+# History: the old per-pixel float dewarp + data-dependent bilinear gather got miscompiled by the
+# lib-wide -O3 -ffast-math NEON auto-vectorizer (collapsed the vertical sample -> column stripes),
+# so this file was forced fully scalar — which made the dewarp ~2 fps.
+# The dewarp now precomputes a remap LUT (once per param change) and the per-frame hot loop is a
+# pure INTEGER Q8/Q16 gather, which the fast-math reassociation cannot touch. So vectorization is
+# safe to re-enable; we keep only -fno-fast-math so the once-per-change FP LUT builder stays precise.
 set_source_files_properties(camera/pano_processor.cpp PROPERTIES
-    COMPILE_OPTIONS "-fno-fast-math;-fno-unsafe-math-optimizations;-fno-vectorize;-fno-slp-vectorize")
+    COMPILE_OPTIONS "-fno-fast-math;-fno-unsafe-math-optimizations")

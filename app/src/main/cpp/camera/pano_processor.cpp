@@ -22,6 +22,8 @@
 #include <arm_neon.h>
 #include <cstdint>
 #include <cstring>
+#include <time.h>
+#include <thread>
 
 #define TAG "PanoProcessor"
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
@@ -128,63 +130,119 @@ inline void rectifyTile(float tx, float ty, float k1, float k2, float aspect,
     v = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
 }
 
-// Bilinear sample of one byte channel in a strided plane. (sxOff,base col) + sample grid (gw x gh).
-inline uint8_t bilinear(const uint8_t* plane, int stride, int colByteOff, int byteStep,
-                        int gw, int gh, float u, float v) {
-    float fx = u * (gw - 1);
-    float fy = v * (gh - 1);
-    int x0 = (int)fx, y0 = (int)fy;
-    int x1 = x0 + 1 < gw ? x0 + 1 : x0;
-    int y1 = y0 + 1 < gh ? y0 + 1 : y0;
-    float ax = fx - x0, ay = fy - y0;
-    const uint8_t* r0 = plane + (size_t)y0 * stride + colByteOff;
-    const uint8_t* r1 = plane + (size_t)y1 * stride + colByteOff;
-    float top = r0[x0 * byteStep] * (1.0f - ax) + r0[x1 * byteStep] * ax;
-    float bot = r1[x0 * byteStep] * (1.0f - ax) + r1[x1 * byteStep] * ax;
-    return (uint8_t)(top * (1.0f - ay) + bot * ay + 0.5f);
+// ---- Precomputed remap LUT (the dewarp mapping is constant per recording) ----
+// rectifyTile + the bilinear index math depend only on (tx,ty,k1,k2,aspect,grid). Recomputing
+// them per pixel every frame (incl. a 1/x reciprocal over ~4.9M samples) was the ~2 fps bottleneck.
+// Precompute (x0,y0,ax,ay + edge step) once per (geometry, k1/k2/aspect, flip), then make the
+// per-frame loop a pure integer Q8/Q16 4-tap gather — no float, no division. The integer gather is
+// also immune to the fast-math gather miscompile that produced the "stripes", so NEON is safe again.
+struct LutEntry {
+    uint16_t x0, y0;          // source base sample (column index / row)
+    uint8_t  ax, ay;          // Q8 bilinear weights (frac * 256, clamped 0..255)
+    uint8_t  xstep, ystep;    // 0/1 — bakes the right/bottom edge clamp in (x1 = x0 + xstep)
+};  // 8 bytes, no padding
+
+struct LutSet { LutEntry* y = nullptr; LutEntry* c = nullptr; };
+
+struct LutCache {
+    uint64_t sig = 0;                      // geometry + k1/k2/aspect signature (NOT flips)
+    int qw = 0, qh = 0, qcH = 0;           // output quadrant dims (Y) + chroma rows
+    int sw = 0, sh = 0, swc = 0, scH = 0;  // source fisheye grids (Y / chroma)
+    LutSet byFlip[4];                      // index = (flipY<<1)|flipX, built lazily
+};
+static LutCache g_lut;
+
+static uint64_t fbits(float f) { uint32_t b; memcpy(&b, &f, 4); return b; }
+
+// 64-bit FNV-1a over the params that change the LUT contents. Flips are excluded — flip combos are
+// cached per slot, so a flip change only builds a new slot instead of rebuilding everything.
+static uint64_t computeSig(float k1, float k2, float aspect,
+                           int panoW, int panoH, int outW, int outH) {
+    uint64_t h = 1469598103934665603ULL;
+    uint64_t words[7] = { fbits(k1), fbits(k2), fbits(aspect),
+                          (uint64_t)panoW, (uint64_t)panoH, (uint64_t)outW, (uint64_t)outH };
+    for (uint64_t w : words) { h ^= w; h *= 1099511628211ULL; }
+    return h;
 }
 
-// Dewarp one fisheye into one output quadrant. Y plane (8bpp).
-inline void dewarpQuadrantY(const uint8_t* src, int panoW,
-                            uint8_t* dst, int outW,
-                            int sxOff, int sw, int sh,
-                            int dox, int doy, int qw, int qh,
-                            bool flipX, bool flipY, float k1, float k2, float aspect) {
-    for (int dy = 0; dy < qh; dy++) {
-        uint8_t* drow = dst + (size_t)(doy + dy) * outW + dox;
-        float ty = (dy + 0.5f) / qh;
+static void freeLutCache() {
+    for (auto& s : g_lut.byFlip) {
+        delete[] s.y; s.y = nullptr;
+        delete[] s.c; s.c = nullptr;
+    }
+}
+
+// Build one plane's LUT: nx samples wide, ny rows; source grid gw x gh; tx/ty = (i+0.5)/N with flip.
+// Runs once per (sig, flip) change on the worker thread — precise FP for parity, speed irrelevant.
+static LutEntry* buildPlaneLut(int nx, int ny, int gw, int gh,
+                               bool flipX, bool flipY, float k1, float k2, float aspect) {
+    LutEntry* lut = new LutEntry[(size_t)nx * ny];
+    for (int iy = 0; iy < ny; iy++) {
+        float ty = (iy + 0.5f) / ny;
         if (flipY) ty = 1.0f - ty;
-        for (int dx = 0; dx < qw; dx++) {
-            float tx = (dx + 0.5f) / qw;
+        LutEntry* row = lut + (size_t)iy * nx;
+        for (int ix = 0; ix < nx; ix++) {
+            float tx = (ix + 0.5f) / nx;
             if (flipX) tx = 1.0f - tx;
             float u, v;
             rectifyTile(tx, ty, k1, k2, aspect, u, v);
-            drow[dx] = bilinear(src, panoW, sxOff, 1, sw, sh, u, v);
+            float fx = u * (gw - 1);
+            float fy = v * (gh - 1);
+            int x0 = (int)fx, y0 = (int)fy;
+            int ax = (int)((fx - x0) * 256.0f + 0.5f);
+            int ay = (int)((fy - y0) * 256.0f + 0.5f);
+            if (ax > 255) ax = 255; else if (ax < 0) ax = 0;
+            if (ay > 255) ay = 255; else if (ay < 0) ay = 0;
+            LutEntry& e = row[ix];
+            e.x0 = (uint16_t)x0;
+            e.y0 = (uint16_t)y0;
+            e.ax = (uint8_t)ax;
+            e.ay = (uint8_t)ay;
+            e.xstep = (uint8_t)((x0 + 1 < gw) ? 1 : 0);
+            e.ystep = (uint8_t)((y0 + 1 < gh) ? 1 : 0);
+        }
+    }
+    return lut;
+}
+
+// Integer Q8/Q16 4-tap gather, Y plane. sxOff folds in the per-quadrant source column.
+static void gatherQuadrantY(const uint8_t* src, int panoW, uint8_t* dst, int outW,
+                            int sxOff, int dox, int doy, int qw, int qh, const LutEntry* lut) {
+    for (int dy = 0; dy < qh; dy++) {
+        uint8_t* drow = dst + (size_t)(doy + dy) * outW + dox;
+        const LutEntry* lrow = lut + (size_t)dy * qw;
+        for (int dx = 0; dx < qw; dx++) {
+            const LutEntry e = lrow[dx];
+            const uint8_t* r0 = src + (size_t)e.y0 * panoW + sxOff + e.x0;
+            const uint8_t* r1 = r0 + (size_t)e.ystep * panoW;
+            uint32_t top = (uint32_t)r0[0] * (256u - e.ax) + (uint32_t)r0[e.xstep] * e.ax;
+            uint32_t bot = (uint32_t)r1[0] * (256u - e.ax) + (uint32_t)r1[e.xstep] * e.ax;
+            drow[dx] = (uint8_t)((top * (256u - e.ay) + bot * e.ay + (1u << 15)) >> 16);
         }
     }
 }
 
-// Dewarp one fisheye chroma block into one output quadrant. NV21(V,U) -> NV12(U,V).
-inline void dewarpQuadrantC(const uint8_t* srcC, int panoW,
-                            uint8_t* dstC, int outW,
-                            int sxOff, int sw, int scH,
-                            int dox, int doy, int qw, int qcH,
-                            bool flipX, bool flipY, float k1, float k2, float aspect) {
-    const int swc = sw / 2;  // chroma samples (pairs) per camera column
+// Integer 4-tap gather, chroma. byteStep 2 (NV21 V,U interleaved); writes NV12 U,V.
+static void gatherQuadrantC(const uint8_t* srcC, int panoW, uint8_t* dstC, int outW,
+                            int sxOff, int dox, int doy, int qw, int qcH, const LutEntry* lut) {
+    const int nx = qw / 2;
     for (int dy = 0; dy < qcH; dy++) {
         uint8_t* drow = dstC + (size_t)(doy + dy) * outW + dox;
-        float ty = (dy + 0.5f) / qcH;
-        if (flipY) ty = 1.0f - ty;
-        for (int dx = 0; dx < qw; dx += 2) {
-            float tx = (dx * 0.5f + 0.5f) / (qw * 0.5f);
-            if (flipX) tx = 1.0f - tx;
-            float u, v;
-            rectifyTile(tx, ty, k1, k2, aspect, u, v);
-            // NV21 interleaved (V,U): V at even byte, U at odd. byteStep=2 per sample.
-            uint8_t vV = bilinear(srcC, panoW, sxOff + 0, 2, swc, scH, u, v);
-            uint8_t vU = bilinear(srcC, panoW, sxOff + 1, 2, swc, scH, u, v);
-            drow[dx]     = vU;  // NV12 U
-            drow[dx + 1] = vV;  // NV12 V
+        const LutEntry* lrow = lut + (size_t)dy * nx;
+        for (int sx = 0; sx < nx; sx++) {
+            const LutEntry e = lrow[sx];
+            const int xs = e.x0 * 2, xst = (e.x0 + e.xstep) * 2;
+            const uint8_t* r0 = srcC + (size_t)e.y0 * panoW + sxOff;   // V at +0, U at +1
+            const uint8_t* r1 = r0 + (size_t)e.ystep * panoW;
+            uint32_t vtop = (uint32_t)r0[xs] * (256u - e.ax) + (uint32_t)r0[xst] * e.ax;
+            uint32_t vbot = (uint32_t)r1[xs] * (256u - e.ax) + (uint32_t)r1[xst] * e.ax;
+            uint32_t utop = (uint32_t)r0[xs + 1] * (256u - e.ax) + (uint32_t)r0[xst + 1] * e.ax;
+            uint32_t ubot = (uint32_t)r1[xs + 1] * (256u - e.ax) + (uint32_t)r1[xst + 1] * e.ax;
+            uint8_t V = (uint8_t)((vtop * (256u - e.ay) + vbot * e.ay + (1u << 15)) >> 16);
+            uint8_t U = (uint8_t)((utop * (256u - e.ay) + ubot * e.ay + (1u << 15)) >> 16);
+            const int dx = sx * 2;
+            drow[dx]     = U;   // NV12 U
+            drow[dx + 1] = V;   // NV12 V
         }
     }
 }
@@ -252,19 +310,49 @@ Java_com_overdrive_app_camera_NativePanoProcessor_tileDewarpNv21ToNv12(
 
     const int sw = panoW / 4, sh = panoH;
     const int qw = outW / 2, qh = outH / 2;
-    for (int q = 0; q < 4; q++) {
-        dewarpQuadrantY(src, panoW, dst, outW, sxOff[q], sw, sh,
-                        QUAD_OX[q] * qw, QUAD_OY[q] * qh, qw, qh,
-                        fx[q] != 0, fy[q] != 0, k1, k2, aspect);
+    const int swc = sw / 2, scH = sh / 2, qcH = qh / 2;
+
+    // Rebuild the LUT cache when geometry / strength changed (a rectifyStrength change arrives as
+    // new k1/k2 -> new sig). Flip combos are cached per slot and built lazily below.
+    const uint64_t sig = computeSig(k1, k2, aspect, panoW, panoH, outW, outH);
+    if (g_lut.sig != sig) {
+        freeLutCache();
+        g_lut.sig = sig;
+        g_lut.qw = qw; g_lut.qh = qh; g_lut.qcH = qcH;
+        g_lut.sw = sw; g_lut.sh = sh; g_lut.swc = swc; g_lut.scH = scH;
     }
+
     const uint8_t* srcC = src + (size_t)panoW * panoH;
     uint8_t* dstC = dst + (size_t)outW * outH;
-    const int scH = sh / 2, qcH = qh / 2;
+
+    // Build each distinct flip combo's LUTs (Y + chroma together) once, serially. Lazy/cached.
     for (int q = 0; q < 4; q++) {
-        dewarpQuadrantC(srcC, panoW, dstC, outW, sxOff[q], sw, scH,
-                        QUAD_OX[q] * qw, QUAD_OY[q] * qcH, qw, qcH,
-                        fx[q] != 0, fy[q] != 0, k1, k2, aspect);
+        const int fc = ((fy[q] != 0) ? 2 : 0) | ((fx[q] != 0) ? 1 : 0);
+        if (g_lut.byFlip[fc].y == nullptr) {
+            struct timespec t0{}, t1{};
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            g_lut.byFlip[fc].y = buildPlaneLut(qw, qh, sw, sh, fx[q] != 0, fy[q] != 0, k1, k2, aspect);
+            g_lut.byFlip[fc].c = buildPlaneLut(qw / 2, qcH, swc, scH, fx[q] != 0, fy[q] != 0, k1, k2, aspect);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+            LOGI("dewarp LUT built (flip=%d k1=%.4f k2=%.4f) in %ld ms", fc, k1, k2, ms);
+        }
     }
+
+    // Gather the 4 quadrants in parallel — each writes a DISJOINT dst region (Y + chroma), src and
+    // the LUTs are read-only. The scalar gather is cache-bound (~110 ms single-threaded for the full
+    // frame); splitting it 4 ways brings it well under the 50 ms / 20 fps budget. One worker stays on
+    // the calling (recorder) thread so we only spawn 3.
+    auto doQuadrant = [&](int q) {
+        const int fc = ((fy[q] != 0) ? 2 : 0) | ((fx[q] != 0) ? 1 : 0);
+        gatherQuadrantY(src, panoW, dst, outW, sxOff[q],
+                        QUAD_OX[q] * qw, QUAD_OY[q] * qh, qw, qh, g_lut.byFlip[fc].y);
+        gatherQuadrantC(srcC, panoW, dstC, outW, sxOff[q],
+                        QUAD_OX[q] * qw, QUAD_OY[q] * qcH, qw, qcH, g_lut.byFlip[fc].c);
+    };
+    std::thread t1(doQuadrant, 1), t2(doQuadrant, 2), t3(doQuadrant, 3);
+    doQuadrant(0);
+    t1.join(); t2.join(); t3.join();
 }
 
 // Alpha-blend an ow x oh ARGB (0xAARRGGBB) overlay onto the top dstH rows of an NV12 frame,

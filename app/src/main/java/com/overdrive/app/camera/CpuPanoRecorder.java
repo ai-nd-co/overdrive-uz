@@ -63,6 +63,11 @@ public final class CpuPanoRecorder {
     private volatile int panoW = -1, panoH = -1;  // C1: volatile — written on callback thread, read on worker
 
     private final LinkedBlockingQueue<byte[]> queue = new LinkedBlockingQueue<>(QUEUE_DEPTH);
+    // Reusable NV21 buffers, recycled between the callback (producer) and the worker (consumer), so
+    // we don't allocate a fresh ~7.4 MB byte[] every frame (which churned ~150 MB/s of garbage and
+    // pinned HeapTaskDaemon at ~20% CPU — cores the dewarp needs).
+    private final java.util.concurrent.ArrayBlockingQueue<byte[]> freePool =
+            new java.util.concurrent.ArrayBlockingQueue<>(QUEUE_DEPTH + 2);
     private volatile Thread worker;
     private volatile boolean running;
 
@@ -74,6 +79,12 @@ public final class CpuPanoRecorder {
 
     private volatile long framesFed;
     private volatile long framesDropped;
+    // Frames dropped at the bounded NV21 queue (producer/callback faster than the worker). This was
+    // previously silent — the drop-oldest path didn't count, so the worker bottleneck was invisible.
+    private volatile long queueDropped;
+    // Worker-thread only: zero-base the fed PTS to the first frame so segment durations can't pick up
+    // a raw System.nanoTime() (~device-uptime) value if a frame ever reaches the muxer un-rebased.
+    private long firstFrameUs = -1L;
 
     public CpuPanoRecorder(HardwareEventRecorderGpu encoder, int outW, int outH,
                            int[] srcXoff, int[] flipX, int[] flipY, int viewIndex,
@@ -165,7 +176,8 @@ public final class CpuPanoRecorder {
         if (overlayRenderer != null) {
             try { overlayRenderer.release(); } catch (Throwable ignored) {}
         }
-        logger.info("CPU recorder stopped (fed=" + framesFed + " dropped=" + framesDropped + ")");
+        logger.info("CPU recorder stopped (fed=" + framesFed + " fedDropped=" + framesDropped
+                + " queueDropped=" + queueDropped + ")");
     }
 
     private void invokeQuiet(String name, Class<?>[] types, Object[] args) {
@@ -192,6 +204,7 @@ public final class CpuPanoRecorder {
                     refreshDewarpCoeffs();
                     sb.clear();
                     sb.put(nv21, 0, Math.min(nv21.length, sb.capacity()));
+                    freePool.offer(nv21);   // data is now in srcBuf — recycle the NV21 buffer
                     // Dewarp parity: when rectifyStrength>0 use the dewarp tiler, else the cheap one.
                     if (rectK1 > 0f || rectK2 > 0f) {
                         NativePanoProcessor.tileDewarpNv21ToNv12(sb, panoW, panoH, dstBuf, outW, outH,
@@ -206,7 +219,9 @@ public final class CpuPanoRecorder {
                     }
                     dstBuf.rewind();
                     dstBuf.get(dstBytes);
-                    long ptsUs = System.nanoTime() / 1_000L;
+                    long nowUs = System.nanoTime() / 1_000L;
+                    if (firstFrameUs < 0) firstFrameUs = nowUs;
+                    long ptsUs = nowUs - firstFrameUs;   // zero-based, monotonic
                     if (encoder.feedFrame(dstBytes, ptsUs)) framesFed++;
                     else framesDropped++;
                 } catch (Throwable t) {
@@ -282,11 +297,14 @@ public final class CpuPanoRecorder {
                     logger.info("CPU recorder first frame: pano=" + w + "x" + h + " bufSize=" + bufSize);
                 }
                 int copyLen = Math.min(data.length, bufSize);
-                byte[] copy = new byte[copyLen];
+                byte[] copy = freePool.poll();          // reuse a recycled buffer when available
+                if (copy == null || copy.length != copyLen) copy = new byte[copyLen];
                 System.arraycopy(data, 0, copy, 0, copyLen);
                 if (!queue.offer(copy)) {   // drop oldest, keep newest
-                    queue.poll();
+                    byte[] dropped = queue.poll();
                     queue.offer(copy);
+                    queueDropped++;         // worker can't keep up — count it (was silent)
+                    if (dropped != null && dropped != EOS) freePool.offer(dropped);  // recycle it
                 }
             } catch (Throwable t) {
                 logger.warn("onPreview parse error: " + t.getMessage());
@@ -297,4 +315,5 @@ public final class CpuPanoRecorder {
 
     public long getFramesFed() { return framesFed; }
     public long getFramesDropped() { return framesDropped; }
+    public long getQueueDropped() { return queueDropped; }
 }
