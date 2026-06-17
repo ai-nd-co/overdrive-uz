@@ -26,6 +26,61 @@ Also fixed in the same change: the previously-**silent queue drops are now
 counted** (`queueDropped` in the stop log), and the **fed PTS is zero-based** as
 a defensive fix for the "170-minute duration" bug.
 
+## Outcome / operational decision (2026-06-17): dewarp OFF, record raw
+
+After comparing the two looks on-car (see "Is dewarp needed?" below), the owner
+chose to **disable the dewarp** (`rectifyStrength = 0`, persisted). So the
+day-to-day state is:
+
+- **Recordings are the raw 2x2 fisheye mosaic at the full ~21 fps**, zero dewarp
+  CPU cost. At strength 0 the recorder takes the cheap tiler path
+  (`tileNv21ToNv12`), not the dewarp path, so none of the throughput ceiling
+  below applies.
+- The LUT/parallel/buffer-pool optimization above is **still in the build** and
+  is what makes dewarp *usable* (~15 fps) if it is ever turned back on. It is no
+  longer on the hot path for normal recording.
+
+So the performance work both (a) made dewarp-on viable and (b) proved the dewarp
+was the *entire* fps cost — turning it off is the simplest way to full fps.
+
+## Is dewarp needed? (the A/B that drove the decision)
+
+Dewarp is a **view transform, not data** — the raw fisheye is the source of
+truth; dewarping just re-projects it flatter, and in doing so **zooms/crops away
+the extreme fisheye edges**. So a dewarped recording has *permanently lost* the
+wide-edge pixels, while a raw recording keeps everything and can be dewarped
+later. The only reason to dewarp at record time is **live on-screen viewing**
+(a separate path); for a stored archive it costs data + frames for nothing.
+
+On-car A/B, same parked scene (`scratch/dewarp-compare/dewarp_{ON,OFF}.png`):
+
+| | Dewarp OFF (`rectifyStrength=0`) | Dewarp ON (`=100`) |
+|---|---|---|
+| Recorded fps | **20.9** (2655 frames / 127s) | ~15 |
+| Look | raw round fisheye, wider FOV, black corners | flatter, straighter, fills frame, slightly cropped |
+| CPU | cheap copy | the optimized dewarp path |
+
+Note it is **all-or-nothing for fps**: any `rectifyStrength > 0` runs the full
+dewarp path, so 50 costs the same ~15 fps as 100 — strength only changes the
+*look*, not the speed.
+
+## Dewarping in post (record raw, correct later)
+
+If a flattened version of a specific clip is ever wanted, dewarp it in an editor
+from the raw recording. Because the file is a **2x2 mosaic of four independent
+fisheyes**, post-correction must be **per quadrant** (split -> correct -> restack),
+not one whole-frame filter. The exact on-car model (to reproduce it precisely):
+
+- per quadrant, output pixel -> normalized `nx,ny`; `nyA = ny * aspect`
+  (aspect = 0.75 on Seal, 0.5625 on Tang);
+- `r2 = nx^2 + nyA^2`, `invDenom = 1/(1 + k1*r2 + k2*r2^2)`,
+  `zoom = 1 + k1*aspect^2 + k2*aspect^4`;
+- `k1 = 0.30 * strength/100`, `k2 = 0.10 * strength/100` (so 0.30 / 0.10 at full).
+
+It is the same division-model family as ffmpeg `lenscorrection` / `v360` — crop
+each 1280x960 quadrant, apply the correction, `xstack` the four back. (Source:
+`pano_processor.cpp::rectifyTile`, mirrored from `GpuMosaicRecorder`'s shader.)
+
 ## Root cause
 
 `CpuPanoRecorder` pulls the 5120x960 NV21 pano via the HAL preview callback, a

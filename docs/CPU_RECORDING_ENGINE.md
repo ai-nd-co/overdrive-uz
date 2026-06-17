@@ -16,8 +16,14 @@ gather) + parallel quadrant gather + an NV21 buffer pool: **2.0 -> 8.9 -> 13.3 -
 ~14.8 fps**, visually byte-correct. The remaining gap to 20 fps is
 memory-bandwidth bound (cores sit idle). Also fixed: the previously-silent queue
 drops are now counted, and the fed PTS is zero-based (defensive fix for the
-"170-minute duration" bug). Full writeup + measurements:
-`docs/2026-06-17-cpu-recording-fps-fix.md`.
+"170-minute duration" bug).
+
+**Decision (2026-06-17): dewarp is OFF (`rectifyStrength=0`, persisted).** Dewarp
+is a view transform, not data; recording raw keeps full FOV + runs the cheap
+tiler at the full ~21 fps, and any correction can be applied per-clip in post. So
+normal recording no longer touches the dewarp path; the optimization above stands
+for whenever dewarp is re-enabled (~15 fps). Full writeup + the A/B + post-dewarp
+parameters: `docs/2026-06-17-cpu-recording-fps-fix.md`.
 
 ## Status update (2026-06-15)
 
