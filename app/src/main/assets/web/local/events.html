@@ -681,6 +681,13 @@
             color: #fb923c;
         }
 
+        .recording-badge.locked {
+            background: rgba(250, 204, 21, 0.18);
+            color: #facc15;
+            display: inline-flex;
+            align-items: center;
+        }
+
         /* v3 severity badges + actor summary (item 6) */
         .recording-badge.sev-notice   { background: rgba(160,160,160,0.20); color: #c2c2c2; }
         .recording-badge.sev-alert    { background: rgba(255,136,0,0.20);   color: #ff9b3d; }
@@ -927,6 +934,16 @@
         
         .action-btn.delete:hover {
             background: var(--danger);
+        }
+
+        /* Locked toggle — amber when the clip is currently locked */
+        .action-btn.locked {
+            color: #facc15;
+            border-color: rgba(250, 204, 21, 0.5);
+        }
+        .action-btn.locked:hover {
+            background: #facc15;
+            color: var(--bg-base);
         }
         
         /* Pagination */
@@ -1889,6 +1906,7 @@
                         <button class="filter-tab" data-filter="sentry" onclick="BYD.events.setFilter('sentry')" data-i18n="events.badge_sentry">Sentry</button>
                         <button class="filter-tab" data-filter="normal" onclick="BYD.events.setFilter('normal')" data-i18n="events.badge_normal">Normal</button>
                         <button class="filter-tab" data-filter="proximity" onclick="BYD.events.setFilter('proximity')" data-i18n="events.badge_proximity">Proximity</button>
+                        <button class="filter-tab" data-filter="locked" onclick="BYD.events.setFilter('locked')" data-i18n="events.filter_locked">Locked</button>
                     </div>
 
                     <div class="storage-stats" id="storageStats">

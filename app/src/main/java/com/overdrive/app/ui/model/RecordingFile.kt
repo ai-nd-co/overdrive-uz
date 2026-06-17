@@ -41,7 +41,10 @@ data class RecordingFile(
     // skip its own date math when results come from the API. Null when the
     // row originated from the direct-FS fallback path — decoration falls
     // back to its in-process grouping in that case.
-    val bucketLabel: String? = null
+    val bucketLabel: String? = null,
+    // ---- User lock state (never auto-deleted). Mirrors the server's
+    // `locked` JSON field, itself backed by the on-disk RecordingLockMarker. ----
+    val locked: Boolean = false
 ) {
     // Secondary constructor for MediaStore results
     constructor(

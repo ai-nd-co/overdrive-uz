@@ -164,6 +164,9 @@ class RecordingLibraryFragment : Fragment() {
     // v3 actor + severity filter state — unchanged semantics
     private val actorClassFilter = mutableSetOf<String>()  // lowercased class group names
     private val severityFilter = mutableSetOf<String>()    // "ALERT" / "CRITICAL"
+    // "Locked only" filter — restricts to user-pinned (never-auto-deleted)
+    // clips. Lives in the filter bottom sheet alongside actor/severity.
+    private var lockedOnly: Boolean = false
 
     /**
      * v3 place filter — short labels (district / city) to keep. Parent
@@ -526,10 +529,18 @@ class RecordingLibraryFragment : Fragment() {
         sheetChipSevAlert?.setOnClickListener     { toggleSeverity("ALERT") }
         sheetChipSevCritical?.setOnClickListener  { toggleSeverity("CRITICAL") }
 
+        val chipLockedOnly = sheetView.findViewById<com.google.android.material.chip.Chip>(R.id.chipLockedOnly)
+        chipLockedOnly?.isChecked = lockedOnly
+        chipLockedOnly?.setOnClickListener {
+            lockedOnly = chipLockedOnly.isChecked
+        }
+
         val btnReset = sheetView.findViewById<MaterialButton>(R.id.btnFilterReset)
         btnReset.setOnClickListener {
             actorClassFilter.clear()
             severityFilter.clear()
+            lockedOnly = false
+            chipLockedOnly?.isChecked = false
             syncSheetChipChecks()
         }
 
@@ -773,7 +784,8 @@ class RecordingLibraryFragment : Fragment() {
             onPlay = { recording -> playRecording(recording) },
             onDelete = { recording -> confirmDelete(recording) },
             onSelectionChanged = { count -> onSelectionChanged(count) },
-            onShare = { recording -> shareSingleRecording(recording) }
+            onShare = { recording -> shareSingleRecording(recording) },
+            onLock = { recording -> toggleLock(recording) }
         )
 
         recyclerRecordings.apply {
@@ -900,7 +912,8 @@ class RecordingLibraryFragment : Fragment() {
             date = dateStr,
             classes = actorClassFilter.toSet(),  // already lowercased
             severities = severitySet,
-            place = placeStr
+            place = placeStr,
+            locked = lockedOnly
         )
     }
 
@@ -1204,6 +1217,7 @@ class RecordingLibraryFragment : Fragment() {
                 || actorClassFilter.isNotEmpty()
                 || severityFilter.isNotEmpty()
                 || placeFilter.isNotEmpty()
+                || lockedOnly
             if (hasFilters) {
                 tvEmptyState.text = getString(R.string.recording_lib_empty_title)
                 tvEmptyStateBody?.visibility = View.VISIBLE
@@ -1352,15 +1366,56 @@ class RecordingLibraryFragment : Fragment() {
     }
 
     private fun confirmDelete(recording: RecordingFile) {
+        // Locked clips get a stronger message — the user is overriding their
+        // own "never delete" pin. Auto-cleanup always skips locked clips; this
+        // is only the explicit manual-delete path.
+        val message = if (recording.locked) {
+            getString(R.string.dialog_delete_recording_locked_message, recording.name)
+        } else {
+            getString(R.string.dialog_delete_recording_message, recording.name)
+        }
         MaterialAlertDialogBuilder(requireContext(), R.style.Theme_Overdrive_M3_Dialog)
             .setIcon(R.drawable.ic_delete)
             .setTitle(getString(R.string.dialog_delete_recording_title))
-            .setMessage(getString(R.string.dialog_delete_recording_message, recording.name))
+            .setMessage(message)
             .setNegativeButton(getString(R.string.action_cancel), null)
             .setPositiveButton(getString(R.string.dialog_delete)) { _, _ ->
                 deleteRecording(recording)
             }
             .show()
+    }
+
+    /**
+     * Toggle the lock on a single recording via the daemon. Optimistically
+     * flips the row's [RecordingFile.locked] so the button/icon and the
+     * "Locked only" filter update without waiting on a full reload.
+     */
+    private fun toggleLock(recording: RecordingFile) {
+        val target = !recording.locked
+        scanExecutor.submit {
+            val ok = try {
+                RecordingsApiClient.setLock(recording.name, target)
+            } catch (t: Throwable) {
+                Log.w(TAG, "setLock failed: ${t.message}")
+                false
+            }
+            activity?.runOnUiThread {
+                if (!isAdded || view == null) return@runOnUiThread
+                if (!ok) {
+                    Toast.makeText(context, getString(R.string.toast_recording_lock_failed), Toast.LENGTH_SHORT).show()
+                    return@runOnUiThread
+                }
+                Toast.makeText(
+                    context,
+                    getString(if (target) R.string.toast_recording_locked else R.string.toast_recording_unlocked),
+                    Toast.LENGTH_SHORT
+                ).show()
+                // Reload so the LOCKED filter / counters stay consistent (an
+                // unlock under the "Locked only" filter drops the row).
+                loadRecordingsForSelectedDate()
+                onContentChanged?.invoke()
+            }
+        }
     }
 
     private fun deleteRecording(recording: RecordingFile) {

@@ -152,6 +152,35 @@
             android:text="@string/recording_lib_chip_critical" />
     </com.google.android.material.chip.ChipGroup>
 
+    <!-- STATUS -->
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="@string/recording_lib_filter_section_status"
+        android:textColor="?attr/colorOnSurfaceVariant"
+        android:textSize="12sp"
+        android:fontFamily="sans-serif-medium"
+        android:letterSpacing="0.08"
+        android:textAllCaps="true"
+        android:paddingTop="20dp"
+        android:paddingBottom="8dp" />
+
+    <com.google.android.material.chip.ChipGroup
+        android:id="@+id/statusChipGroup"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        app:chipSpacingHorizontal="6dp"
+        app:chipSpacingVertical="6dp"
+        app:singleLine="false">
+
+        <com.google.android.material.chip.Chip
+            android:id="@+id/chipLockedOnly"
+            style="@style/Widget.Material3.Chip.Filter"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/recording_lib_chip_locked" />
+    </com.google.android.material.chip.ChipGroup>
+
     <!-- Apply button -->
     <com.google.android.material.button.MaterialButton
         android:id="@+id/btnFilterApply"

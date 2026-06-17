@@ -165,9 +165,12 @@ public class RecordingsApiHandler {
             String placeContains = params.get("placeContains");
             // Country narrowing — ISO 3166-1 alpha-2 lowercased.
             String country = params.get("country");
+            // LOCKED filter — only user-pinned (never-auto-deleted) clips.
+            boolean locked = "true".equalsIgnoreCase(params.get("locked"))
+                    || "1".equals(params.get("locked"));
             listRecordings(out, type, date, page, pageSize,
                     classes, severities, proximities, place,
-                    placeContains, country);
+                    placeContains, country, locked);
             return true;
         }
 
@@ -188,8 +191,10 @@ public class RecordingsApiHandler {
             String proximities = params.get("proximity");
             String placeContains = params.get("placeContains");
             String country = params.get("country");
+            boolean locked = "true".equalsIgnoreCase(params.get("locked"))
+                    || "1".equals(params.get("locked"));
             listPlaces(out, type, date, classes, severities, proximities,
-                    placeContains, country);
+                    placeContains, country, locked);
             return true;
         }
 
@@ -231,6 +236,18 @@ public class RecordingsApiHandler {
         if (path.startsWith("/api/recordings/inflight/") && method.equals("GET")) {
             String filename = path.substring("/api/recordings/inflight/".length());
             serveInflightStatus(out, filename);
+            return true;
+        }
+
+        // Lock / unlock a recording — pins it so retention auto-cleanup
+        // never deletes it. Creates/removes the on-disk "<name>.mp4.lock"
+        // marker (the durable truth) and mirrors it into the index.
+        if (path.startsWith("/api/recordings/") && method.equals("POST")
+                && (path.endsWith("/lock") || path.endsWith("/unlock"))) {
+            boolean lock = path.endsWith("/lock");
+            int tail = lock ? "/lock".length() : "/unlock".length();
+            String filename = path.substring(16, path.length() - tail);
+            setRecordingLock(out, filename, lock);
             return true;
         }
 
@@ -717,7 +734,7 @@ public class RecordingsApiHandler {
     private static void listRecordings(OutputStream out, String typeFilter, String dateFilter,
                                        int page, int pageSize) throws Exception {
         listRecordings(out, typeFilter, dateFilter, page, pageSize,
-                null, null, null, null, null, null);
+                null, null, null, null, null, null, false);
     }
 
     /**
@@ -739,7 +756,8 @@ public class RecordingsApiHandler {
                                        String proximityFilter,
                                        String placeFilter,
                                        String placeContainsFilter,
-                                       String countryFilter) throws Exception {
+                                       String countryFilter,
+                                       boolean lockedFilter) throws Exception {
         RecordingsIndex idx = RecordingsIndex.getInstance();
         RecordingsIndex.WarmupSnapshot snap = idx.warmupState();
         if (!snap.complete && snap.total > 0) {
@@ -764,7 +782,7 @@ public class RecordingsApiHandler {
 
         RecordingsIndex.Filter f = buildFilter(typeFilter, dateFilter,
                 classFilter, severityFilter, proximityFilter, placeFilter,
-                placeContainsFilter, countryFilter);
+                placeContainsFilter, countryFilter, lockedFilter);
 
         int totalCount = idx.queryCount(f);
         int totalPages = (int) Math.ceil((double) totalCount / pageSize);
@@ -815,8 +833,10 @@ public class RecordingsApiHandler {
                                                       String classFilter, String severityFilter,
                                                       String proximityFilter, String placeFilter,
                                                       String placeContainsFilter,
-                                                      String countryFilter) {
+                                                      String countryFilter,
+                                                      boolean lockedFilter) {
         RecordingsIndex.Filter f = new RecordingsIndex.Filter();
+        f.locked = lockedFilter;
         // Multi-type CSV is the native-fragment path (Dashcam segment
         // wants NORMAL + OEM_DASHCAM + PROXIMITY together). Single-type
         // (web events.html) stays as-is and auto-folds oemDashcam under
@@ -929,13 +949,15 @@ public class RecordingsApiHandler {
                                    String classFilter, String severityFilter,
                                    String proximityFilter,
                                    String placeContainsFilter,
-                                   String countryFilter) throws Exception {
+                                   String countryFilter,
+                                   boolean lockedFilter) throws Exception {
         // Indexed GROUP BY query — replaces the prior in-memory bucket
         // walk over the full filtered set. Same response shape, ~10-100x
         // faster on a 1000-clip library.
         RecordingsIndex.Filter f = buildFilter(typeFilter, dateFilter,
                 classFilter, severityFilter, proximityFilter,
-                /* placeFilter */ null, placeContainsFilter, countryFilter);
+                /* placeFilter */ null, placeContainsFilter, countryFilter,
+                lockedFilter);
         List<RecordingsIndex.PlaceBucket> buckets =
                 RecordingsIndex.getInstance().queryPlaces(f, PLACES_LIMIT);
 
@@ -1172,6 +1194,43 @@ public class RecordingsApiHandler {
     /**
      * Delete a recording.
      */
+    private static void setRecordingLock(OutputStream out, String filename, boolean lock)
+            throws Exception {
+        // Security: prevent path traversal
+        if (filename.contains("..") || filename.contains("/")) {
+            HttpResponse.sendJsonError(out, Messages.get("errors.recordings_invalid_filename"));
+            return;
+        }
+
+        File file = findVideoFile(filename);
+        if (file == null) {
+            HttpResponse.sendJsonError(out, Messages.get("errors.recordings_not_found"));
+            return;
+        }
+
+        // The on-disk marker is the durable source of truth; flip it first.
+        boolean ok = lock
+                ? com.overdrive.app.storage.RecordingLockMarker.lock(file)
+                : com.overdrive.app.storage.RecordingLockMarker.unlock(file);
+
+        // Mirror into the index so the LOCKED filter reflects it immediately.
+        try {
+            com.overdrive.app.server.RecordingsIndex.getInstance()
+                    .setLocked(filename, lock);
+        } catch (Throwable ignored) {
+            // Index may be uninitialised; parse() re-derives from the marker
+            // on the next upsert/reconcile, so the column self-heals.
+        }
+
+        JSONObject response = new JSONObject();
+        response.put("success", ok);
+        response.put("locked", lock && ok);
+        if (!ok) {
+            response.put("error", Messages.get("errors.recordings_lock_failed"));
+        }
+        HttpResponse.sendJson(out, response.toString());
+    }
+
     private static void deleteRecording(OutputStream out, String filename) throws Exception {
         // Security: prevent path traversal
         if (filename.contains("..") || filename.contains("/")) {
@@ -1229,6 +1288,10 @@ public class RecordingsApiHandler {
             // RecordingsIndex may not be initialised yet; the
             // FileObserver / reconcile path will catch up.
         }
+
+        // Drop the lock marker too, so a future identically-named clip
+        // doesn't inherit a stale lock. Covers both single + batch delete.
+        com.overdrive.app.storage.RecordingLockMarker.unlock(mp4File);
 
         // JSON event timeline
         String jsonName = filename.replace(".mp4", ".json");

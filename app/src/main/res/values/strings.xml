@@ -74,6 +74,7 @@
     <string name="cd_player_quadrant_left">Show left camera</string>
     <string name="cd_delete">Delete</string>
     <string name="cd_share">Share</string>
+    <string name="cd_lock">Lock or unlock recording</string>
     <string name="cd_expand">Expand</string>
     <string name="cd_configure">Configure</string>
     <string name="cd_download_log">Download log</string>
@@ -301,6 +302,8 @@
     <string name="recording_lib_filter_reset">Reset</string>
     <string name="recording_lib_filter_section_what">What</string>
     <string name="recording_lib_filter_section_severity">Severity</string>
+    <string name="recording_lib_filter_section_status">Status</string>
+    <string name="recording_lib_chip_locked">Locked only</string>
     <string name="recording_lib_filter_section_type">Type</string>
     <string name="recording_lib_filter_section_place">Place</string>
     <string name="recording_lib_place_search_hint">Search places…</string>
@@ -586,7 +589,11 @@
     <string name="toast_cannot_play_video">Cannot play video: %1$s</string>
     <string name="dialog_delete_recording_title">Delete Recording</string>
     <string name="dialog_delete_recording_message">Delete %1$s?\nThis cannot be undone.</string>
+    <string name="dialog_delete_recording_locked_message">%1$s is LOCKED (protected from auto-delete).\nDelete it anyway? This cannot be undone.</string>
     <string name="toast_recording_deleted">Recording deleted</string>
+    <string name="toast_recording_locked">Recording locked</string>
+    <string name="toast_recording_unlocked">Recording unlocked</string>
+    <string name="toast_recording_lock_failed">Failed to update lock</string>
     <string name="toast_recording_delete_failed">Failed to delete recording</string>
     <string name="toast_batch_delete_partial">%1$d deleted, %2$d failed</string>
     <string name="play_with_chooser">Play with</string>

@@ -4458,7 +4458,15 @@ public class HardwareEventRecorderGpu {
                     logger.warn("Skipping deletion of recent file (age=" + fileAge + "ms): " + file.getName());
                     continue;
                 }
-                
+
+                // Skip user-locked segments. The lock is a sibling
+                // "<name>.mp4.lock" marker (see RecordingLockMarker) and must
+                // survive loop-rotation just like the storage reaper honors it.
+                if (com.overdrive.app.storage.RecordingLockMarker.isLocked(file)) {
+                    logger.info("Skipping locked segment: " + file.getName());
+                    continue;
+                }
+
                 long fileSize = file.length();
                 if (file.delete()) {
                     totalSize -= fileSize;

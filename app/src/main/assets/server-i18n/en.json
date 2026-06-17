@@ -61,6 +61,7 @@
     "recordings_invalid_range_header": "Invalid Range header",
     "recordings_file_no_longer_accessible": "File no longer accessible",
     "recordings_delete_failed": "Failed to delete file",
+    "recordings_lock_failed": "Failed to update lock state",
     "recordings_body_required": "Request body is required",
     "recordings_no_filenames": "No filenames provided",
     "recordings_max_batch_with_count": "Maximum batch size is {0}",

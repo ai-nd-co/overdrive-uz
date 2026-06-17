@@ -4,6 +4,7 @@ import android.util.Log
 import com.overdrive.app.ui.model.RecordingFile
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -91,7 +92,9 @@ object RecordingsApiClient {
          */
         val placeContains: String? = null,
         /** ISO 3166-1 alpha-2 country, lowercased. */
-        val country: String? = null
+        val country: String? = null,
+        /** When true, restrict to user-locked clips (the LOCKED filter). */
+        val locked: Boolean = false
     ) {
         /**
          * Build the query string for /api/recordings. CSV joins to match
@@ -117,6 +120,7 @@ object RecordingsApiClient {
             if (!place.isNullOrEmpty()) sb.append("&place=").append(enc(place))
             if (!placeContains.isNullOrEmpty()) sb.append("&placeContains=").append(enc(placeContains))
             if (!country.isNullOrEmpty()) sb.append("&country=").append(enc(country))
+            if (locked) sb.append("&locked=true")
             return sb.toString()
         }
 
@@ -131,6 +135,7 @@ object RecordingsApiClient {
             if (!place.isNullOrEmpty()) appendParam(sb, "place", place)
             if (!placeContains.isNullOrEmpty()) appendParam(sb, "placeContains", placeContains)
             if (!country.isNullOrEmpty()) appendParam(sb, "country", country)
+            if (locked) appendParam(sb, "locked", "true")
             return sb.toString()
         }
 
@@ -355,6 +360,35 @@ object RecordingsApiClient {
         }
     }
 
+    /**
+     * POST /api/recordings/{filename}/lock|unlock. Creates/removes the
+     * durable on-disk lock marker and mirrors it into the index. Returns
+     * true on HTTP 200 with {success:true}.
+     */
+    fun setLock(filename: String, lock: Boolean): Boolean {
+        return try {
+            if (filename.isEmpty() || filename.contains("..") || filename.contains("/")) {
+                return false
+            }
+            val action = if (lock) "lock" else "unlock"
+            val req = Request.Builder()
+                .url("$BASE_URL/api/recordings/${enc(filename)}/$action")
+                .post(ByteArray(0).toRequestBody(null))
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    Log.w(TAG, "setLock HTTP ${resp.code} for $filename")
+                    return false
+                }
+                val body = resp.body?.string() ?: return false
+                JSONObject(body).optBoolean("success", false)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "setLock failed: ${t.message}")
+            false
+        }
+    }
+
     // -------------------------------------------------------------------
     // Internals
     // -------------------------------------------------------------------
@@ -434,6 +468,7 @@ object RecordingsApiClient {
         // emitted by RecordingsIndex.bucketLabelFor(ts). Passing it through
         // lets RecordingSectionHeaderDecoration skip its own date math.
         val bucketLabel = rec.optString("bucketLabel", "").takeIf { it.isNotEmpty() }
+        val locked = rec.optBoolean("locked", false)
 
         return RecordingFile(
             file = File(absPath),
@@ -457,7 +492,8 @@ object RecordingsApiClient {
             placeSource = placeSource,
             startLat = startLat,
             startLng = startLng,
-            bucketLabel = bucketLabel
+            bucketLabel = bucketLabel,
+            locked = locked
         )
     }
 

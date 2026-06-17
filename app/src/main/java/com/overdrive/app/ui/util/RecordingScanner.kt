@@ -325,7 +325,14 @@ object RecordingScanner {
             if (file.length() <= 0 || !file.canRead()) continue
             if (seen.contains(file.name)) continue
 
-            val recording = RecordingFile.fromFile(file, type)
+            val recording = RecordingFile.fromFile(file, type)?.let {
+                // Lock state from the on-disk marker. The daemon-backed path
+                // gets this from the API JSON; in this direct-FS fallback we
+                // read the sibling "<name>.lock" so the lock button/state is
+                // still correct when the daemon is unreachable.
+                val locked = File(file.parentFile, file.name + ".lock").exists()
+                if (locked) it.copy(locked = true) else it
+            }
             if (recording != null) {
                 // v3 sidecar enrichment (item 7). Backwards-compat: legacy clips
                 // simply have no sidecar and the recording is added unchanged.

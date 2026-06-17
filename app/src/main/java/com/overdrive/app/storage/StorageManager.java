@@ -3551,6 +3551,16 @@ public class StorageManager {
                 continue;
             }
 
+            // Locked recordings are pinned by the user and must never be
+            // auto-reaped. The marker is a sibling "<name>.mp4.lock" file, so
+            // this is a pure filesystem check that holds even if the H2 index
+            // is down. Only .mp4 anchors can be locked; sidecars/aux follow
+            // their anchor and are handled below.
+            if (file.getName().endsWith(".mp4") && RecordingLockMarker.isLocked(file)) {
+                logDebug("Skipping locked recording: " + file.getName());
+                continue;
+            }
+
             long fileSize = file.length();
             boolean deleted = file.delete();
             if (!deleted) {
@@ -3578,6 +3588,11 @@ public class StorageManager {
                         com.overdrive.app.server.RecordingsIndex
                                 .getInstance().remove(file.getName());
                     } catch (Throwable ignored) {}
+                    // Drop any lock marker so a future identically-named clip
+                    // can't inherit a stale lock. (Locked anchors are skipped
+                    // above, so this normally only no-ops; it guards the rare
+                    // stale-marker case.)
+                    RecordingLockMarker.unlock(file);
                 }
 
                 // Sidecars share the anchor's stem and are dead weight once

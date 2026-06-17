@@ -30,7 +30,8 @@ class RecordingAdapter(
     private val onPlay: (RecordingFile) -> Unit,
     private val onDelete: (RecordingFile) -> Unit,
     private val onSelectionChanged: ((Int) -> Unit)? = null,
-    private val onShare: ((RecordingFile) -> Unit)? = null
+    private val onShare: ((RecordingFile) -> Unit)? = null,
+    private val onLock: ((RecordingFile) -> Unit)? = null
 ) : ListAdapter<RecordingFile, RecordingAdapter.RecordingViewHolder>(RecordingDiffCallback()) {
     
     // Cache for thumbnails — size-bounded LRU. The cap is set in BYTES so a
@@ -98,6 +99,7 @@ class RecordingAdapter(
         private val tvSize: TextView = itemView.findViewById(R.id.tvSize)
         private val btnDelete: ImageButton = itemView.findViewById(R.id.btnDelete)
         private val btnShare: ImageButton? = itemView.findViewById(R.id.btnShare)
+        private val btnLock: ImageButton? = itemView.findViewById(R.id.btnLock)
         private val cbSelect: CheckBox = itemView.findViewById(R.id.cbSelect)
         private val tvFilename: TextView? = itemView.findViewById(R.id.tvFilename)
         private val tvSeverity: TextView? = itemView.findViewById(R.id.tvSeverity)
@@ -198,6 +200,7 @@ class RecordingAdapter(
                 cbSelect.isChecked = recording.path in selectedItems
                 btnDelete.visibility = View.GONE
                 btnShare?.visibility = View.GONE
+                btnLock?.visibility = View.GONE
 
                 cbSelect.setOnCheckedChangeListener { _, isChecked ->
                     if (isChecked) selectedItems.add(recording.path)
@@ -225,6 +228,19 @@ class RecordingAdapter(
                 } else {
                     btnShare?.visibility = View.GONE
                     btnShare?.setOnClickListener(null)
+                }
+                // Per-tile lock toggle — only wired when the host opted in.
+                // Icon reflects current state: filled padlock = locked.
+                if (onLock != null) {
+                    btnLock?.visibility = View.VISIBLE
+                    btnLock?.setImageResource(
+                        if (recording.locked) R.drawable.ic_lock else R.drawable.ic_lock_open
+                    )
+                    btnLock?.isSelected = recording.locked
+                    btnLock?.setOnClickListener { onLock.invoke(recording) }
+                } else {
+                    btnLock?.visibility = View.GONE
+                    btnLock?.setOnClickListener(null)
                 }
                 // Tile body opens the player. Long-press = enter multi-select.
                 itemView.setOnClickListener { onPlay(recording) }

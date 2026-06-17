@@ -1287,7 +1287,14 @@ BYD.events = {
         try {
             let url = '/api/recordings';
             const params = [];
-            if (this.currentFilter !== 'all') params.push('type=' + this.currentFilter);
+            // The LOCKED tab is not a server "type" — it's an orthogonal
+            // narrowing. Send locked=true and leave the type unfiltered so
+            // locked clips of every kind (360/sentry/proximity/dvr) show.
+            if (this.currentFilter === 'locked') {
+                params.push('locked=true');
+            } else if (this.currentFilter !== 'all') {
+                params.push('type=' + this.currentFilter);
+            }
             if (this.selectedDate) params.push('date=' + this.selectedDate);
             // v3 actor filters (item 6) + place filter (item 7) — all
             // server-side now so pagination + totalCount stay honest
@@ -1451,7 +1458,7 @@ BYD.events = {
                 (rec.duration ? '<span class="duration-badge">' + rec.duration + '</span>' : '') +
                 '</div>' +
                 '<div class="recording-info">' +
-                '<div class="recording-name"><span class="recording-badge ' + rec.type + '">' + badge + '</span>' + sevBadge + fname + '</div>' +
+                '<div class="recording-name"><span class="recording-badge ' + rec.type + '">' + badge + '</span>' + sevBadge + (rec.locked ? '<span class="recording-badge locked" title="' + BYD.i18n.t('events.locked_badge') + '"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></span>' : '') + fname + '</div>' +
                 '<div class="recording-meta"><span>' + rec.dateFormatted + '</span><span>' + rec.timeFormatted + '</span><span>' + rec.sizeFormatted + '</span></div>' +
                 placeRow +
                 actorRow +
@@ -1459,6 +1466,7 @@ BYD.events = {
                 (this.selectMode ? '' : 
                 '<div class="recording-actions">' +
                 '<button class="action-btn" onclick="event.stopPropagation(); BYD.events.downloadVideo(\'' + rec.filename + '\')" title="' + BYD.i18n.t('common.download') + '"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></button>' +
+                '<button class="action-btn' + (rec.locked ? ' locked' : '') + '" onclick="event.stopPropagation(); BYD.events.toggleLock(\'' + rec.filename + '\', ' + (rec.locked ? 'true' : 'false') + ')" title="' + BYD.i18n.t(rec.locked ? 'common.unlock' : 'common.lock') + '"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/>' + (rec.locked ? '<path d="M7 11V7a5 5 0 0 1 10 0v4"/>' : '<path d="M7 11V7a5 5 0 0 1 9.9-1"/>') + '</svg></button>' +
                 '<button class="action-btn delete" onclick="event.stopPropagation(); BYD.events.deleteRecording(\'' + rec.filename + '\')" title="' + BYD.i18n.t('common.delete') + '"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></button>' +
                 '</div>') +
                 '</div>';
@@ -1633,8 +1641,44 @@ BYD.events = {
         document.body.removeChild(a);
     },
     
+    async toggleLock(filename, currentlyLocked) {
+        const action = currentlyLocked ? 'unlock' : 'lock';
+        try {
+            const res = await fetch('/api/recordings/' + filename + '/' + action, { method: 'POST' });
+            const data = await res.json();
+            if (data.success) {
+                // Reflect locally so the LOCKED tab / badge update without a
+                // full reload race. Server marker + index are already flipped.
+                const rec = this.recordings.find(function (r) { return r.filename === filename; });
+                if (rec) rec.locked = !currentlyLocked;
+                // On the LOCKED tab an unlock removes the row, so reload;
+                // elsewhere a cheap re-render flips the badge/button in place.
+                if (this.currentFilter === 'locked') {
+                    await this.loadRecordings();
+                } else {
+                    this.renderRecordings();
+                }
+                if (BYD.core && BYD.core.showToast) {
+                    BYD.core.showToast(BYD.i18n.t(currentlyLocked ? 'events.toast_unlocked' : 'events.toast_locked'), 'success');
+                }
+            } else {
+                alert(data.error || BYD.i18n.t('errors.generic'));
+            }
+        } catch (e) {
+            console.error('Lock toggle failed:', e);
+            alert(BYD.i18n.t('errors.generic'));
+        }
+    },
+
     async deleteRecording(filename) {
-        if (!confirm(BYD.i18n.t('events.confirm_delete_one', {filename: filename}))) return;
+        // Locked clips get a stronger confirmation — the user is overriding
+        // their own "never delete" pin. Auto-cleanup still skips them; this
+        // is only the explicit manual-delete path.
+        const rec = this.recordings.find(function (r) { return r.filename === filename; });
+        const confirmMsg = (rec && rec.locked)
+            ? BYD.i18n.t('events.confirm_delete_locked', {filename: filename})
+            : BYD.i18n.t('events.confirm_delete_one', {filename: filename});
+        if (!confirm(confirmMsg)) return;
 
         // If the modal player is currently showing this recording, pause it
         // and detach the source BEFORE the DELETE goes through. Otherwise

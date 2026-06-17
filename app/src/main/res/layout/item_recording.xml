@@ -211,6 +211,17 @@
                     tools:text="125 MB" />
 
                 <ImageButton
+                    android:id="@+id/btnLock"
+                    android:layout_width="32dp"
+                    android:layout_height="32dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/cd_lock"
+                    android:src="@drawable/ic_lock_open"
+                    android:visibility="gone"
+                    app:tint="?attr/colorOnSurfaceVariant"
+                    tools:visibility="visible" />
+
+                <ImageButton
                     android:id="@+id/btnDelete"
                     android:layout_width="32dp"
                     android:layout_height="32dp"

@@ -111,7 +111,7 @@ public final class RecordingsIndex {
 
     // Schema version. Bump when the column layout changes; init() runs
     // ALTER TABLE IF NOT EXISTS for every additive change.
-    private static final int SCHEMA_VERSION = 1;
+    private static final int SCHEMA_VERSION = 2;
 
     // Singleton — one index per daemon process.
     private static volatile RecordingsIndex INSTANCE;
@@ -259,8 +259,21 @@ public final class RecordingsIndex {
                 ")"
             );
 
+            // Additive migrations for already-created tables. CREATE TABLE
+            // IF NOT EXISTS above is a no-op on an existing DB, so a new
+            // column only lands via an explicit ALTER. ADD COLUMN IF NOT
+            // EXISTS makes this idempotent across reboots and fresh installs.
+            //
+            // locked (schema v2): mirror of the on-disk RecordingLockMarker
+            // ("<name>.mp4.lock"). The marker is the durable source of truth
+            // (survives an index rebuild); this column exists only so the
+            // list/filter queries can find locked clips without a directory
+            // scan. parse() re-derives it from the marker on every upsert.
+            stmt.execute("ALTER TABLE recordings ADD COLUMN IF NOT EXISTS locked BOOLEAN DEFAULT FALSE");
+
             // Indexes — covering most common access patterns.
             stmt.execute("CREATE INDEX IF NOT EXISTS idx_rec_ts ON recordings(ts_ms DESC)");
+            stmt.execute("CREATE INDEX IF NOT EXISTS idx_rec_locked ON recordings(locked)");
             stmt.execute("CREATE INDEX IF NOT EXISTS idx_rec_type_ts ON recordings(type, ts_ms DESC)");
             stmt.execute("CREATE INDEX IF NOT EXISTS idx_rec_ymd ON recordings(ymd)");
             stmt.execute("CREATE INDEX IF NOT EXISTS idx_rec_place ON recordings(place_short)");
@@ -324,7 +337,7 @@ public final class RecordingsIndex {
         if (!initialized || row == null) return false;
         String sql =
             "MERGE INTO recordings KEY(filename) VALUES (" +
-            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
             ps.setString(1, row.filename);
             ps.setString(2, row.absPath);
@@ -351,6 +364,8 @@ public final class RecordingsIndex {
             setNullableDouble(ps, 23, row.startLat);
             setNullableDouble(ps, 24, row.startLng);
             ps.setString(25, row.ymd);
+            // locked is the last column (added via ALTER), position 26.
+            ps.setBoolean(26, row.locked);
             ps.executeUpdate();
             return true;
         } catch (Exception e) {
@@ -371,6 +386,26 @@ public final class RecordingsIndex {
             return ps.executeUpdate() > 0;
         } catch (Exception e) {
             logger.warn("remove failed for " + filename + ": " + e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Update the {@code locked} mirror column for a filename. Called by the
+     * API after creating/removing the on-disk marker so the LOCKED filter
+     * reflects the change immediately, without waiting for the next parse.
+     * The marker remains the source of truth; this is the fast-path cache.
+     * No-op when the filename isn't indexed.
+     */
+    public synchronized boolean setLocked(String filename, boolean locked) {
+        if (!initialized || filename == null || filename.isEmpty()) return false;
+        try (PreparedStatement ps = connection.prepareStatement(
+                "UPDATE recordings SET locked = ? WHERE filename = ?")) {
+            ps.setBoolean(1, locked);
+            ps.setString(2, filename);
+            return ps.executeUpdate() > 0;
+        } catch (Exception e) {
+            logger.warn("setLocked failed for " + filename + ": " + e.getMessage());
             return false;
         }
     }
@@ -893,6 +928,11 @@ public final class RecordingsIndex {
          * Indexed via place_country column.
          */
         public String country;
+        /**
+         * When true, restrict to locked clips (the LOCKED filter). null/false
+         * = no narrowing. Stacks with every other filter.
+         */
+        public boolean locked;
     }
 
     /**
@@ -1150,6 +1190,9 @@ public final class RecordingsIndex {
             appendAnd(where, "LOWER(place_country) = ?");
             args.add(f.country.toLowerCase(Locale.US));
         }
+        if (f.locked) {
+            appendAnd(where, "locked = TRUE");
+        }
     }
 
     private static String sentryCompanionExistsSql() {
@@ -1219,6 +1262,7 @@ public final class RecordingsIndex {
         c.type = f.type; c.date = f.date; c.place = f.place;
         c.placeContains = f.placeContains;
         c.country = f.country;
+        c.locked = f.locked;
         c.types = f.types == null ? null : new HashSet<>(f.types);
         c.classes = f.classes == null ? null : new HashSet<>(f.classes);
         c.severities = f.severities == null ? null : new HashSet<>(f.severities);
@@ -1242,6 +1286,10 @@ public final class RecordingsIndex {
         r.absPath = mp4.getAbsolutePath();
         r.sizeBytes = mp4.length();
         r.mp4Mtime = mp4.lastModified();
+        // Lock state is read from the on-disk marker on every parse so that
+        // any re-upsert (geo merge, reconcile) re-asserts the durable truth
+        // and the DB column can never drift out of sync with the marker.
+        r.locked = com.overdrive.app.storage.RecordingLockMarker.isLocked(mp4);
 
         // Type + timestamp from filename pattern.
         Matcher cam = CAM_PATTERN.matcher(name);
@@ -1395,6 +1443,11 @@ public final class RecordingsIndex {
         rec.put("videoUrl", "/video/" + name);
         rec.put("thumbnailUrl", "/thumb/" + name);
 
+        // Lock state — mirrored from the on-disk marker. Always present so
+        // the web + native lists can render the lock toggle without a
+        // per-row probe.
+        rec.put("locked", rs.getBoolean("locked"));
+
         int sv = rs.getInt("schema_version");
         if (sv > 0) rec.put("schemaVersion", sv);
 
@@ -1535,6 +1588,7 @@ public final class RecordingsIndex {
         Double startLat;
         Double startLng;
         String ymd;
+        boolean locked;
     }
 
     private static final class DirEntry {
