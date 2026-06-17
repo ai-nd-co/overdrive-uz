@@ -68,9 +68,9 @@ Overdrive can record **5 cameras across 2 files** when fully configured:
 - Optionally the windshield can ALSO be composited into the top 30% band of the 360 mosaic (`recordLayout=1` / `DASHCAM_SPLIT=0.70`, `GpuMosaicRecorder.java:322`); default `recordLayout=0` is the plain 2x2 with no windshield band.
 - Concurrent pano+OEM encode is bitrate-budget-capped against the Venus block (`OemDashcamPipeline.java:802-864`).
 
-## 4. The recordings list filter (Normal / Sentry / Proximity)
+## 4. The recordings list filter (Normal / Sentry / Proximity / Locked)
 
-The UI filter buttons are **Sentry / Normal / Proximity** (`assets/web/local/events.html:1888-1891`) — "Normal" is the "dashcam" one. Categorization is **purely by filename prefix** (`RecordingsIndex.java:1198-1231`):
+The UI filter buttons are **Sentry / Normal / Proximity / Locked** (`assets/web/local/events.html:1888-1892`) — "Normal" is the "dashcam" one. Type categorization is **purely by filename prefix** (`RecordingsIndex.java:1198-1231`):
 
 | Prefix | DB `type` | Filter bucket | Meaning |
 |---|---|---|---|
@@ -83,6 +83,8 @@ The UI filter buttons are **Sentry / Normal / Proximity** (`assets/web/local/eve
 - **"Normal" intentionally merges `cam_*` (360) + ACC-on `dvr_*` (windshield)** — both are driving recordings.
 - **Historical bug, now fixed in repo:** surveillance-time `dvr_*` files used to be folded into Normal even when they clearly belonged to the same parked event as an `event_*` clip. The indexer now correlates by timestamp and buckets those clips with Sentry.
 - **Still true:** any filename that matches none of the known patterns still falls back to `type=normal` (`:1226-1230`). That is a separate catch-all behavior, not the sentry DVR bug above.
+
+**Locked** is an orthogonal filter, not a type. It selects clips the user has pinned so retention never deletes them (`?locked=true`), and stacks with everything else. A lock is a zero-byte `<name>.mp4.lock` marker beside the clip (durable truth), mirrored into the index `locked` column for fast filtering. Both reapers (`StorageManager.ensureSpace`, `HardwareEventRecorderGpu.cleanupOldSegments`) skip a clip when its marker exists — a pure `File.exists()` check that holds even if the index is down. Toggle via `POST /api/recordings/<name>/lock|unlock`. Manual delete is still allowed (with a stronger confirm); only auto-cleanup is blocked. Full writeup: `docs/2026-06-17-recording-lock-feature.md`.
 
 ## 5. Historical bug: 360 fails to record while driving (CPU engine cold-start)
 
