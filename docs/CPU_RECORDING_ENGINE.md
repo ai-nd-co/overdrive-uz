@@ -6,6 +6,19 @@ This documents the "CPU recording engine" added to Overdrive: why it exists, how
 
 ---
 
+## Status update (2026-06-17) — CPU 360 recordings were ~1-2 fps; now ~15 fps
+
+The CPU dewarp was recomputing a per-pixel division-model warp + bilinear gather
+**every frame, fully scalar**, so the worker only kept ~2 fps and the bounded
+NV21 queue silently dropped ~90% of frames — the 360 (`cam_*`) recordings played
+as a ~1-2 fps slideshow while driving. Fixed by a precomputed remap LUT (integer
+gather) + parallel quadrant gather + an NV21 buffer pool: **2.0 -> 8.9 -> 13.3 ->
+~14.8 fps**, visually byte-correct. The remaining gap to 20 fps is
+memory-bandwidth bound (cores sit idle). Also fixed: the previously-silent queue
+drops are now counted, and the fed PTS is zero-based (defensive fix for the
+"170-minute duration" bug). Full writeup + measurements:
+`docs/2026-06-17-cpu-recording-fps-fix.md`.
+
 ## Status update (2026-06-15)
 
 This file is still the authoritative architecture write-up, but parts of the
