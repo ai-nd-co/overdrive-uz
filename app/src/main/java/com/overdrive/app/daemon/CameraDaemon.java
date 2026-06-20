@@ -3290,6 +3290,24 @@ public class CameraDaemon {
             } catch (Throwable t) {
                 log("wake-launch acc-edge fire failed (non-fatal): " + t.getMessage());
             }
+            // Refresh Air on wake (opt-in, default OFF + dry-run): open windows/roof for a fresh-air
+            // flush, close glass back to the parked snapshot, then apply the climate preset. Runs on
+            // its own worker; the manager no-ops unless armed in config.
+            try {
+                com.overdrive.app.automation.refresh.RefreshAirManager.INSTANCE.onAccOn();
+            } catch (Throwable t) {
+                log("refresh-air acc-on fire failed (non-fatal): " + t.getMessage());
+            }
+        } else {
+            // Refresh Air on park: capture + persist the parked glass snapshot, then (per config) shut
+            // all windows + roof. The snapshot is the close-back target for the next ACC-ON vent. The
+            // collector is still alive here (the critical BydVehicleData snapshot ran just above);
+            // polling shuts down later at setAccState(false). Runs on its own worker (honors dry-run).
+            try {
+                com.overdrive.app.automation.refresh.RefreshAirManager.INSTANCE.onAccOff();
+            } catch (Throwable t) {
+                log("refresh-air acc-off snapshot failed (non-fatal): " + t.getMessage());
+            }
         }
 
         log("ACC state changed: " + (accIsOff ? "OFF (entering sentry)" : "ON (exiting sentry)"));

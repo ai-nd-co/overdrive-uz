@@ -412,6 +412,9 @@ dependencies {
     implementation("org.mozilla:rhino:1.7.14")
 
     testImplementation(libs.junit)
+    // Real org.json on the unit-test classpath: the android.jar stub throws "Stub!" for every call,
+    // which would break any test exercising JSON (e.g. RefreshSnapshot persistence).
+    testImplementation("org.json:json:20231013")
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
 }

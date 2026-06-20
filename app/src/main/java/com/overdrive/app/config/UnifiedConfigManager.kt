@@ -82,6 +82,7 @@ object UnifiedConfigManager {
         unified.put("tripAnalytics", JSONObject())
         unified.put("oemDashcam", JSONObject())
         unified.put("wakeLaunch", JSONObject())
+        unified.put("refreshAir", JSONObject())
         unified.put("version", 1)
         unified.put("lastModified", System.currentTimeMillis())
         
@@ -193,7 +194,39 @@ object UnifiedConfigManager {
         val wakeLaunch = config.optJSONObject("wakeLaunch") ?: JSONObject().also {
             config.put("wakeLaunch", it)
         }
-        
+
+        // Refresh Air vent. Model: ACC-OFF snapshots parked glass; ACC-ON vents + closes glass back +
+        // applies the climate preset. Safe-by-default: opt-in OFF + dry-run ON. No lock gate / no
+        // crash recovery (owner's choice). Sunroof venting stays off until validated on this car.
+        val refreshAir = config.optJSONObject("refreshAir") ?: JSONObject().also {
+            config.put("refreshAir", it)
+        }
+        if (!refreshAir.has("onWakeEnabled")) refreshAir.put("onWakeEnabled", false)
+        if (!refreshAir.has("dryRun")) refreshAir.put("dryRun", true)
+        if (!refreshAir.has("ventSeconds")) refreshAir.put("ventSeconds", 30)
+        if (!refreshAir.has("windowPercent")) refreshAir.put("windowPercent", 50)
+        if (!refreshAir.has("fanLevel")) refreshAir.put("fanLevel", 7)
+        // MAX COOLING during the open vent — the only proven compressor/cooling trigger; cold settles
+        // low while hot air escapes the open glass (owner's model 2026-06-20).
+        if (!refreshAir.has("ventMaxCool")) refreshAir.put("ventMaxCool", true)
+        if (!refreshAir.has("openWindows")) refreshAir.put("openWindows", true)
+        if (!refreshAir.has("ventSunPanels")) refreshAir.put("ventSunPanels", false)
+        // ACC-OFF: capture the parked glass snapshot (close-back target for the next ACC-ON vent).
+        if (!refreshAir.has("snapshotOnPark")) refreshAir.put("snapshotOnPark", true)
+        // ACC-OFF: after snapshotting, also try to shut all windows + roof (best-effort; firmware also
+        // closes on lock). Default off — the SDK usually can't move glass once ACC is off.
+        if (!refreshAir.has("closeGlassOnPark")) refreshAir.put("closeGlassOnPark", false)
+        // COMFORT restored AFTER the vent+cool-down (2026-06-20): AC on + SYNCED comfort temp (both zones
+        // via the cracked setAcTemperature(0,X)+(2,X) recipe — this also cancels max cooling) + per-seat
+        // ventilation. Per-zone-independent temp / AUTO / cycle are not reliably settable on this car.
+        val climatePreset = refreshAir.optJSONObject("climatePreset") ?: JSONObject().also {
+            refreshAir.put("climatePreset", it)
+        }
+        if (!climatePreset.has("acOn")) climatePreset.put("acOn", true)
+        if (!climatePreset.has("comfortTempC")) climatePreset.put("comfortTempC", 24)
+        if (!climatePreset.has("driverSeatVentLevel")) climatePreset.put("driverSeatVentLevel", 1)
+        if (!climatePreset.has("passengerSeatVentLevel")) climatePreset.put("passengerSeatVentLevel", 0)
+
         // Surveillance defaults
         if (!surveillance.has("minObjectSize")) surveillance.put("minObjectSize", 0.08)
         if (!surveillance.has("aiConfidence")) surveillance.put("aiConfidence", 0.25)
@@ -1237,6 +1270,16 @@ object UnifiedConfigManager {
     @JvmStatic
     fun setWakeLaunch(wakeLaunch: JSONObject): Boolean {
         return updateSection("wakeLaunch", wakeLaunch)
+    }
+
+    @JvmStatic
+    fun getRefreshAir(): JSONObject {
+        return loadConfig().optJSONObject("refreshAir") ?: JSONObject()
+    }
+
+    @JvmStatic
+    fun setRefreshAir(refreshAir: JSONObject): Boolean {
+        return updateSection("refreshAir", refreshAir)
     }
 
 

@@ -16,6 +16,18 @@ class RouterVehicleActionSink(
         if (action.contains("trunk", ignoreCase = true)) {
             return ActionResult(false, "trunk actions are not allowed")
         }
+        // Refresh Air is an orchestration (snapshot/restore + closed loops), not a single router
+        // command, so it bypasses VehicleCommandRouter and runs on its own worker. We only reach here
+        // when the engine is Live (dry-run is short-circuited upstream in ScriptHost.vehicleCall), so
+        // start a real (live) vent.
+        if (action == "refresh-air") {
+            return try {
+                val accepted = com.overdrive.app.automation.refresh.RefreshAirManager.runAsync(false)
+                ActionResult(accepted, if (accepted) "refresh-air started" else "refresh-air rejected (already in flight)")
+            } catch (e: Exception) {
+                ActionResult(false, "refresh-air error: ${e.message}")
+            }
+        }
         val cmd: VehicleCommandRouter.VehicleCommand = when (action) {
             "lock" -> VehicleCommandRouter.LockCommand()
             "unlock" -> VehicleCommandRouter.UnlockCommand()

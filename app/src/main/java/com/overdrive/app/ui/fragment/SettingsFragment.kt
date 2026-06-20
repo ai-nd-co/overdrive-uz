@@ -28,6 +28,7 @@ import com.overdrive.app.ui.fragment.settings.SettingsDaemonsFragment
 import com.overdrive.app.ui.fragment.settings.SettingsOverlayFragment
 import com.overdrive.app.ui.fragment.settings.SettingsPrivacyFragment
 import com.overdrive.app.ui.fragment.settings.SettingsRecordingFragment
+import com.overdrive.app.ui.fragment.settings.SettingsRefreshAirFragment
 import com.overdrive.app.ui.fragment.settings.SettingsSecurityFragment
 import com.overdrive.app.ui.fragment.settings.SettingsSurveillanceFragment
 import com.overdrive.app.ui.util.PreferencesManager
@@ -69,6 +70,7 @@ class SettingsFragment : Fragment() {
         APPEARANCE(R.string.settings_section_appearance, R.drawable.ic_dashboard),
         RECORDING(R.string.settings_section_recording, R.drawable.ic_recording, navigates = true),
         SURVEILLANCE(R.string.settings_section_surveillance, R.drawable.ic_sentry, navigates = true),
+        REFRESH_AIR(R.string.settings_section_refresh_air, R.drawable.ic_refresh_air),
         OVERLAY(R.string.settings_section_overlay, R.drawable.ic_overlay_rec_active),
         SECURITY(R.string.settings_section_security, R.drawable.ic_security_lock),
         DAEMONS(R.string.settings_section_daemons, R.drawable.ic_services),
@@ -200,6 +202,7 @@ class SettingsFragment : Fragment() {
         Section.APPEARANCE -> SettingsAppearanceFragment()
         Section.RECORDING -> SettingsRecordingFragment()
         Section.SURVEILLANCE -> SettingsSurveillanceFragment()
+        Section.REFRESH_AIR -> SettingsRefreshAirFragment()
         Section.OVERLAY -> SettingsOverlayFragment()
         Section.SECURITY -> SettingsSecurityFragment()
         Section.DAEMONS -> SettingsDaemonsFragment()

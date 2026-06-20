@@ -215,15 +215,30 @@ public final class AutoServiceDebugApiHandler {
      * {@code arg=opcode}. Gated by {@code confirm=YES}.
      */
     private static boolean handleSdkRemoteControl(OutputStream out, Map<String, String> q) throws Exception {
+        // GENERALIZED experiment tool: call any <Class>Device method by name with N int args
+        // (arg=comma-separated). Works for setters AND int-arg getters (read-back).
+        //   class=Ac      method=setAcCompressorMode      arg=1
+        //   class=Ac      method=setAcTemperature          arg=1,26,0,1
+        //   class=Ac      method=getTemprature             arg=1        (read-back)
+        //   class=Setting method=setSeatVentilatingState   arg=1,2
         String klass = q.getOrDefault("class", "Setting");
         String methodName = q.get("method");
-        Integer arg = parseIntParam(q, "arg");
-        if (methodName == null || arg == null) {
-            HttpResponse.sendJsonError(out, "Need 'method' and 'arg' params");
+        String argStr = q.get("arg");
+        if (methodName == null || argStr == null) {
+            HttpResponse.sendJsonError(out, "Need 'method' and 'arg' (arg = comma-separated ints)");
             return true;
         }
         if (!"YES".equals(q.get("confirm"))) {
             HttpResponse.sendJsonError(out, "Refusing without confirm=YES");
+            return true;
+        }
+        int[] args;
+        try {
+            String[] parts = argStr.split(",");
+            args = new int[parts.length];
+            for (int i = 0; i < parts.length; i++) args[i] = Integer.parseInt(parts[i].trim());
+        } catch (Exception e) {
+            HttpResponse.sendJsonError(out, "arg must be comma-separated ints: " + e.getMessage());
             return true;
         }
 
@@ -231,12 +246,9 @@ public final class AutoServiceDebugApiHandler {
             com.overdrive.app.byd.BydDataCollector.getInstance();
         Object device;
         try {
-            java.lang.reflect.Field f;
-            if ("Bodywork".equalsIgnoreCase(klass)) {
-                f = collector.getClass().getDeclaredField("bodyworkDevice");
-            } else {
-                f = collector.getClass().getDeclaredField("settingDevice");
-            }
+            // PascalCase shorthand -> lowerCamel field (Ac->acDevice, Setting->settingDevice, ...)
+            String fname = Character.toLowerCase(klass.charAt(0)) + klass.substring(1) + "Device";
+            java.lang.reflect.Field f = collector.getClass().getDeclaredField(fname);
             f.setAccessible(true);
             device = f.get(collector);
         } catch (Exception e) {
@@ -252,21 +264,34 @@ public final class AutoServiceDebugApiHandler {
         r.put("class", klass);
         r.put("deviceClass", device.getClass().getName());
         r.put("method", methodName);
-        r.put("arg", arg);
+        r.put("args", argStr);
 
         try {
-            java.lang.reflect.Method m = device.getClass().getMethod(methodName, Integer.TYPE);
+            java.lang.reflect.Method target = null;
+            for (java.lang.reflect.Method m : device.getClass().getMethods()) {
+                if (!m.getName().equals(methodName) || m.getParameterCount() != args.length) continue;
+                boolean allInt = true;
+                for (Class<?> p : m.getParameterTypes()) {
+                    if (p != int.class && p != Integer.class) { allInt = false; break; }
+                }
+                if (allInt) { target = m; break; }
+            }
+            if (target == null) {
+                r.put("ok", false);
+                r.put("error", "No method " + methodName + " with " + args.length + " int params");
+                HttpResponse.sendJson(out, r.toString());
+                return true;
+            }
+            Object[] boxed = new Object[args.length];
+            for (int i = 0; i < args.length; i++) boxed[i] = Integer.valueOf(args[i]);
             long t0 = System.nanoTime();
-            Object result = m.invoke(device, arg);
+            Object result = target.invoke(device, boxed);
             long latencyMs = (System.nanoTime() - t0) / 1_000_000;
             r.put("ok", true);
             r.put("latencyMs", latencyMs);
             r.put("result", result == null ? JSONObject.NULL : result.toString());
-            r.put("returnType", m.getReturnType().getSimpleName());
-            CameraDaemon.log(TAG + ": SDK " + klass + "." + methodName + "(" + arg + ") = " + result);
-        } catch (NoSuchMethodException e) {
-            r.put("ok", false);
-            r.put("error", "NoSuchMethod: " + methodName + "(int)");
+            r.put("returnType", target.getReturnType().getSimpleName());
+            CameraDaemon.log(TAG + ": SDK " + klass + "." + methodName + "(" + argStr + ") = " + result);
         } catch (Exception e) {
             r.put("ok", false);
             r.put("error", e.getClass().getSimpleName() + ": "

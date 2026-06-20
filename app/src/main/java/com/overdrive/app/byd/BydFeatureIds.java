@@ -183,6 +183,15 @@ public final class BydFeatureIds {
     public static final int WIPER_REAR_AREA_STATE = resolveOrFallback("Wiper.REAR_AREA_STATE", 1196425226);
     public static final int WIPER_FRONT_LEVEL = resolveOrFallback("Wiper.FRONT_WIPER_LEVEL", 321912848);
 
+    // ==================== RAIN / OUTSIDE CONDITIONS (candidates — validate on-car) ====================
+    // Catalog ids from BYD/firmware/analysis/byd-event-ids.json. The numeric fallback IS the on-car id;
+    // these are read via callGetSingle and probed through DaemonStateProvider's `state.sensors`.
+    public static final int BODY_CLOSE_WINDOW_FOR_RAIN = resolveOrFallback("Body.BODYWORK_CLOSE_WINDOW_FOR_RAIN", 0x48E0002B);
+    public static final int BODY_CONVERTIBLE_ALLOW_RAINY = resolveOrFallback("Body.BODYWORK_CONVERTIBLE_SIGNAL_ALLOW_RAINY_POPUP_STATUS", 0x04C001AC);
+    public static final int ADAS_HEAVY_RAIN = resolveOrFallback("Adas.ADAS_HEAVY_RAIN_DOWNGRADE_GRADING_REMINDER", 0x2CB000CE);
+    public static final int AC_AQS_OUTSIDE = resolveOrFallback("Ac.AC_AQS_LEVEL_OUTSIDE_THE_CAR", 0x35B0000B);
+    public static final int AC_AIRQUALITY_OUTSIDE = resolveOrFallback("Ac.AC_AIR_QUALITY_COMPREHENSIVE_LEVEL_OUTSIDE_THE_CAR", 0x35B00015);
+
     // ==================== DOORLOCK ====================
     public static final int DOORLOCK_CHILDLOCK_LEFT_SET = resolveOrFallback("DoorLock.COMMAND_AREA_CHILDLOCK_LEFT_SET", 1276141584);
     public static final int DOORLOCK_CHILDLOCK_RIGHT_SET = resolveOrFallback("DoorLock.COMMAND_AREA_CHILDLOCK_RIGHT_SET", 1276141586);

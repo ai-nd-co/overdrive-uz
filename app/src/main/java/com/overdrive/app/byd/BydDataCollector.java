@@ -4235,6 +4235,42 @@ public class BydDataCollector {
         }
     }
 
+    /**
+     * Toggle automatic climate AUTO mode. On this car AUTO governs the BLOWER/fan curve (and airflow),
+     * NOT the temperature setpoint — see docs/2026-06-19-ac-controls-investigation.md. Used by the
+     * Refresh Air post-vent climate preset (set AUTO instead of a manual fan level, which AUTO would
+     * otherwise override / leave "stuck").
+     */
+    public boolean setAcAutoMode(boolean on) {
+        try {
+            return BydDeviceHelper.sendSetCommand(acDevice, BydFeatureIds.AC_AUTO_MODE_SET, on ? 1 : 0);
+        } catch (Exception e) {
+            logger.debug("setAcAutoMode failed: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Debug/probe: read a raw feature id from a named BYD device via callGetSingle. Returns the live
+     * int, or -1 (call failed / device absent) or -10011 (BYD HAL "no such feature" = unsupported on
+     * this model). Used by DaemonStateProvider to investigate which rain/outside signals are live.
+     */
+    public int probeFeature(String deviceName, int featureId) {
+        Object dev;
+        switch (deviceName) {
+            case "bodywork": dev = bodyworkDevice; break;
+            case "ac": dev = acDevice; break;
+            case "adas": dev = adasDevice; break;
+            case "setting": dev = settingDevice; break;
+            case "light": dev = lightDevice; break;
+            case "instrument": dev = instrumentDevice; break;
+            case "sensor": dev = sensorDevice; break;
+            default: return -1;
+        }
+        if (dev == null) return -1;
+        return BydDeviceHelper.callGetSingle(dev, featureId);
+    }
+
     // --- Windows ---
     public boolean setSunWindowCommand(int area, int command) {
         try {
@@ -4800,57 +4836,43 @@ public class BydDataCollector {
 
     public boolean setSeatVentilation(int position, int level) {
         try {
-            if (position < 1 || position > 4) return false;
-            if (level < 0 || level > 3) return false;
-            // Level normalization: coerceIn(level, 0, 2) + 1 → 0→1(off), 1→2(low), 2→3(high).
-            // Matches Commander's BYDCarController.normalizeSeatLevel().
-            int normalizedLevel = Math.min(level, 2) + 1;
-
-            // Capability gate via BYDAutoSettingDevice.hasFeature(). The
-            // canonical SDK exposes this for hardware detection — if it
-            // returns DEVICE_NOT_HAS_THE_FEATURE we know the vehicle (e.g.
-            // Atto 3 base trim) doesn't have ventilated seats wired and we
-            // shouldn't pretend the SDK accepting the call means anything.
-            // Probed once per session and cached.
-            if (!seatVentFeatureProbed) {
-                seatVentFeatureProbed = true;
-                seatVentFeatureSupported = probeHasFeature(settingDevice, "SEAT_VENTILATING");
-                if (!seatVentFeatureSupported) {
-                    logger.warn("Seat ventilation: hasFeature(\"SEAT_VENTILATING\") returned 0. "
-                        + "Vehicle hardware lacks ventilated seats. UI should grey out the control.");
-                }
-            }
-
-            // Use the canonical SDK method directly. Commander uses the same
-            // call (BYDCarController.setSeatVentilationInternal at line 3017
-            // of the decompile) and the BYD stub SDK at
-            // android/hardware/bydauto/setting/BYDAutoSettingDevice.java only
-            // defines this name. The previous "fallback chain" of
-            // setSeatBlowingState / setSeatCoolingState / etc. was guesswork
-            // — none of those exist in either Commander's reference or the
-            // stub SDK. Removed.
-            Method m;
-            try {
-                m = settingDevice.getClass().getMethod("setSeatVentilatingState", int.class, int.class);
-            } catch (NoSuchMethodException nsme) {
-                logger.warn("Seat ventilation: setSeatVentilatingState not present on this firmware "
-                    + "(framework-side gap, not hardware) — cannot control ventilation.");
-                return false;
-            }
-            Object result = m.invoke(settingDevice, position, normalizedLevel);
-            boolean accepted = result instanceof Integer && ((Integer) result).intValue() == 0;
-            if (!accepted) {
-                logger.debug("setSeatVentilatingState(" + position + ", " + normalizedLevel
-                    + ") returned " + result);
-                return false;
-            }
-            // Honest result: only return true when the hardware actually
-            // exists. Otherwise the SDK accepts the call but nothing happens
-            // physically and the UI would mislead the user with a green
-            // toast.
-            return seatVentFeatureSupported;
+            // Front seats only on this car: driver=1, passenger=2 (no rear-seat ventilation hardware).
+            if (position < 1 || position > 2) return false;
+            if (level < 0 || level > 2) return false;
+            // SDK encoding is 1=off, 2=low, 3=high (see onSettingsCallback). Our 0/1/2 -> 1/2/3.
+            int sdkValue = Math.min(level, 2) + 1;
+            // PROVEN on the Seal U (2026-06-20 live probe): the setSeatVentilatingState(pos, sdkValue)
+            // METHOD works and physically toggles seatCool. The OLD bug was returning the
+            // hasFeature("SEAT_VENTILATING") flag (a false-negative on this car) even though the call
+            // succeeded — so it always reported FAIL. Use the call result, NOT hasFeature; do NOT use
+            // sendSetCommand (that path silently no-ops here). No cloud (owner's explicit choice).
+            java.lang.reflect.Method m =
+                settingDevice.getClass().getMethod("setSeatVentilatingState", int.class, int.class);
+            Object result = m.invoke(settingDevice, position, sdkValue);
+            boolean ok = result instanceof Integer && ((Integer) result).intValue() == 0;
+            logger.debug("setSeatVentilation pos=" + position + " level=" + level
+                + " sdk=" + sdkValue + " -> " + ok);
+            return ok;
         } catch (Exception e) {
             logger.debug("setSeatVentilation failed: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Engage / release MAX COOLING. PROVEN on the Seal U (2026-06-20): setAcMaxCoolingState(1)
+     * is the only int-API path that engages the compressor (getAcCompressorMode 0 -> 1 = real cold
+     * air). The dedicated setAcCompressorMode setter needs a BYDAutoEventValue object we can't build,
+     * and "AUTO" does not engage cooling. NOTE: any manual temperature set cancels max cooling.
+     */
+    public boolean setAcMaxCooling(boolean on) {
+        try {
+            java.lang.reflect.Method m =
+                acDevice.getClass().getMethod("setAcMaxCoolingState", int.class);
+            Object result = m.invoke(acDevice, on ? 1 : 0);
+            return result instanceof Integer && ((Integer) result).intValue() == 0;
+        } catch (Exception e) {
+            logger.debug("setAcMaxCooling failed: " + e.getMessage());
             return false;
         }
     }

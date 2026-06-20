@@ -121,6 +121,80 @@ public class AutomationApiHandler {
             return true;
         }
 
+        // Manual lever: close glass back to the parked snapshot (no vent, no preset).
+        //   POST /api/automation/refresh-air/restore { dryRun? }
+        if (route.equals("/api/automation/refresh-air/restore") && method.equalsIgnoreCase("POST")) {
+            com.overdrive.app.automation.refresh.RefreshAirManager mgr =
+                    com.overdrive.app.automation.refresh.RefreshAirManager.INSTANCE;
+            boolean dry = false;
+            if (body != null && !body.trim().isEmpty()) {
+                JSONObject in;
+                try { in = new JSONObject(body); }
+                catch (Exception e) { HttpResponse.sendError(out, 400, "invalid JSON body"); return true; }
+                if (in.has("dryRun")) {
+                    if (!(in.opt("dryRun") instanceof Boolean)) { HttpResponse.sendError(out, 400, "dryRun must be a boolean"); return true; }
+                    dry = in.getBoolean("dryRun");
+                }
+            }
+            if (mgr.isRunning()) { HttpResponse.sendError(out, 409, "a Refresh Air run is already in progress"); return true; }
+            HttpResponse.sendJson(out, new JSONObject(mgr.restoreLast(dry).toJson()).toString());
+            return true;
+        }
+
+        // Read/write the persisted Refresh Air config — the in-app settings screen uses this.
+        //   GET  /api/automation/refresh-air/config            -> the full refreshAir config section
+        //   POST /api/automation/refresh-air/config { ...keys } -> merge + persist (ranges clamped on read)
+        if (route.equals("/api/automation/refresh-air/config")) {
+            if (method.equalsIgnoreCase("POST")) {
+                if (body == null || body.trim().isEmpty()) { HttpResponse.sendError(out, 400, "empty body"); return true; }
+                JSONObject in;
+                try { in = new JSONObject(body); }
+                catch (Exception e) { HttpResponse.sendError(out, 400, "invalid JSON body"); return true; }
+                boolean ok = com.overdrive.app.config.UnifiedConfigManager.updateSection("refreshAir", in);
+                if (!ok) { HttpResponse.sendError(out, 500, "failed to persist refreshAir config"); return true; }
+                // Echo the merged config back so the UI re-syncs to the persisted truth.
+                HttpResponse.sendJson(out, com.overdrive.app.config.UnifiedConfigManager.getRefreshAir().toString());
+                return true;
+            }
+            HttpResponse.sendJson(out, com.overdrive.app.config.UnifiedConfigManager.getRefreshAir().toString());
+            return true;
+        }
+
+        // Refresh Air vent: open glass for a flush -> hold -> close back to parked snapshot -> climate preset.
+        //   GET  /api/automation/refresh-air            -> { running, onWakeEnabled, parkedSnapshot, last{...} }
+        //   POST /api/automation/refresh-air { dryRun? } -> starts a run (dryRun omitted = use config; false = LIVE)
+        if (route.equals("/api/automation/refresh-air")) {
+            com.overdrive.app.automation.refresh.RefreshAirManager mgr =
+                    com.overdrive.app.automation.refresh.RefreshAirManager.INSTANCE;
+            if (method.equalsIgnoreCase("POST")) {
+                Boolean dryOverride = null;
+                if (body != null && !body.trim().isEmpty()) {
+                    JSONObject in;
+                    try { in = new JSONObject(body); }
+                    catch (Exception e) { HttpResponse.sendError(out, 400, "invalid JSON body"); return true; }
+                    if (in.has("dryRun")) {
+                        if (!(in.opt("dryRun") instanceof Boolean)) { HttpResponse.sendError(out, 400, "dryRun must be a boolean"); return true; }
+                        dryOverride = in.getBoolean("dryRun");
+                    }
+                }
+                boolean accepted = mgr.runAsync(dryOverride);
+                if (!accepted) { HttpResponse.sendError(out, 409, "a Refresh Air operation is already in flight"); return true; }
+                JSONObject o = new JSONObject();
+                o.put("started", true);
+                o.put("dryRun", dryOverride != null ? dryOverride.booleanValue() : mgr.dryRunConfigured());
+                HttpResponse.sendJson(out, o.toString());
+                return true;
+            }
+            JSONObject o = new JSONObject();
+            o.put("running", mgr.isRunning());
+            o.put("onWakeEnabled", mgr.onWakeEnabled());
+            o.put("dryRunConfigured", mgr.dryRunConfigured());
+            o.put("parkedSnapshot", mgr.hasParkedSnapshot());
+            o.put("last", new JSONObject(mgr.lastResultJson()));
+            HttpResponse.sendJson(out, o.toString());
+            return true;
+        }
+
         HttpResponse.sendError(out, 404, "Unknown automation route: " + route);
         return true;
     }

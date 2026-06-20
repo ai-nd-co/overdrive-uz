@@ -135,6 +135,10 @@ class ScriptEngine(
         act("climateTemp", "climate-temp") { a -> mapOf("tempC" to (a.getOrNull(0) as? Number)) }
         act("climateFan", "climate-fan") { a -> mapOf("level" to (a.getOrNull(0) as? Number)) }
         act("lights", "lights") { a -> if (a.isEmpty()) emptyMap() else mapOf("on" to a[0]) }
+        // Refresh Air vent (ACC-ON path): open glass for a flush -> hold -> close back to the parked
+        // (ACC-OFF) snapshot -> apply the climate preset. Fire-and-forget; actuates only when the
+        // engine is Live (dry-run short-circuits in ScriptHost.vehicleCall).
+        act("refreshAir", "refresh-air") { emptyMap() }
         ScriptableObject.putProperty(scope, "vehicle", vehicle)
     }
 

@@ -670,6 +670,7 @@
     <string name="settings_section_privacy">Privacy &amp; data</string>
     <string name="settings_section_overlay">Status overlay</string>
     <string name="settings_section_security">Security</string>
+    <string name="settings_section_refresh_air">Refresh Air</string>
     <string name="settings_overlay_subtitle">Choose which segments of the floating status pill stay visible.</string>
     <string name="settings_overlay_camera_title">Camera indicator</string>
     <string name="settings_overlay_camera_subtitle">Show the REC / PROX badge while recording is active.</string>
